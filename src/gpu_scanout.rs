@@ -86,10 +86,16 @@ impl Scanout {
         if self.hw_present_active { self.shared_back.as_ref().map(|b| b.handle) } else { None }
     }
 
-    /// The kernel recovered a legacy-only scanout. Keep the existing mapped
-    /// shared allocation solely as a CPU back buffer; stop importing it or
-    /// caching hardware cursor state from the retired VirtIO generation.
-    pub fn retire_hardware_path(&mut self, damage: &mut crate::damage_runtime::Cache) {
+    /// A complete CPU frame has been presented after shared scanout failed.
+    /// Keep the mapped allocation solely as a CPU back buffer. If the same
+    /// device still supports cursorq, explicitly hide its old cursor before
+    /// switching to software; the independently recovered legacy backend
+    /// correctly returns Unsupported and cannot show that old hardware cursor.
+    pub fn retire_hardware_path(&mut self, damage: &mut crate::damage_runtime::Cache) -> bool {
+        if self.hw_cursor_active || self.last_cursor.is_some_and(|(_,_,visible)|visible) {
+            let status=libdunit::display_move_cursor(0,0,false);
+            if status!=0 && status!=libdunit::EOPNOTSUPP { return false; }
+        }
         self.hw_present_active = false;
         self.hw_cursor_active = false;
         self.hw_cursor_probed = true;
@@ -97,6 +103,7 @@ impl Scanout {
         self.direct_active = false;
         self.direct_last = None;
         damage.invalidate();
+        true
     }
 
     pub fn back_mut<'a>(&'a mut self, fallback: &'a mut Vec<u32>) -> &'a mut [u32] {

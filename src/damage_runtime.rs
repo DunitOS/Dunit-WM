@@ -99,48 +99,40 @@ fn to_rect(r: (i32, i32, usize, usize)) -> Rect {
     }
 }
 
-fn rect_contains(outer: Rect, inner: Rect) -> bool {
-    inner.x >= outer.x
-        && inner.y >= outer.y
-        && inner.x as i64 + inner.w as i64 <= outer.x as i64 + outer.w as i64
-        && inner.y as i64 + inner.h as i64 <= outer.y as i64 + outer.h as i64
-}
-
-fn present_rect(
+/// Publish final CPU pixels without a backend transition on a partial image.
+/// Shared failure (any errno) returns Full to the caller, which repaints the
+/// complete frame before it may try the ordinary framebuffer backend.
+fn present_regions(
     shared_back_handle: Option<u32>,
-    back: &[u32],
-    bw: usize,
-    bh: usize,
-    r: Rect,
-    scratch: &mut Vec<u32>,
-    performance: &mut crate::performance::Profiler,
-) -> bool {
-    if r.w == 0 || r.h == 0 || r.x < 0 || r.y < 0 {
-        return true;
-    }
-    if let Some(handle) = shared_back_handle {
-        let perf_present = performance.stamp();
-        let rect = [[r.x as u32, r.y as u32, r.w, r.h]];
-        let res = libdunit::display_present_shared(handle, bw as u32, bh as u32, &rect, None);
-        performance.present(perf_present, (r.w as u64) * (r.h as u64), res == 0);
-        if res == 0 { return true; }
-        // A legacy-only recovery must begin with a full scene. The caller
-        // already turns a failed partial present into full composition.
-        if res == libdunit::EOPNOTSUPP { return false; }
-    }
-    scratch.clear();
-    for y in r.y as usize..r.y as usize + r.h as usize {
-        scratch.extend_from_slice(
-            &back[y * bw + r.x as usize..y * bw + r.x as usize + r.w as usize],
-        );
-    }
-    let bytes = unsafe {
-        core::slice::from_raw_parts(scratch.as_ptr() as *const u8, scratch.len() * 4)
-    };
-    let perf_present = performance.stamp();
-    let res = libdunit::fb_present(bytes, r.w, r.h, r.x as u32, r.y as u32);
-    performance.present_legacy(perf_present, u64::from(r.w) * u64::from(r.h), res == 0, bytes.len(), true);
-    res == 0
+    back:&[u32],bw:usize,bh:usize,
+    batch:&plan::PresentBatch,
+    scratch:&mut Vec<u32>,
+    performance:&mut crate::performance::Profiler,
+)->bool{
+    if bw.checked_mul(bh)!=Some(back.len()){return false;}
+    let (Ok(width),Ok(height))=(u32::try_from(bw),u32::try_from(bh))else{return false;};
+    batch.dispatch(shared_back_handle.is_some(),|submission|match submission{
+        plan::Submission::Shared{rects,pixels}=>{
+            let perf_present=performance.stamp();
+            let res=libdunit::display_present_shared(shared_back_handle.unwrap(),width,height,rects,None);
+            performance.present(perf_present,pixels,res==0);
+            res==0
+        }
+        plan::Submission::Legacy([x,y,w,h])=>{
+            let pixels=(w as usize).checked_mul(h as usize).unwrap();
+            scratch.clear();
+            if scratch.try_reserve(pixels).is_err(){return false;}
+            for yy in y as usize..(y+h) as usize {
+                let start=yy*bw+x as usize;
+                scratch.extend_from_slice(&back[start..start+w as usize]);
+            }
+            let bytes=unsafe{core::slice::from_raw_parts(scratch.as_ptr() as *const u8,scratch.len()*4)};
+            let perf_present=performance.stamp();
+            let res=libdunit::fb_present(bytes,w,h,x,y);
+            performance.present_legacy(perf_present,u64::from(w)*u64::from(h),res==0,bytes.len(),true);
+            res==0
+        }
+    })
 }
 
 impl Cache {
@@ -340,33 +332,27 @@ impl Cache {
             } else {
                 self.cursor_under.clear();
             }
-            let ok = match (old_cursor.map(to_rect), new_cursor.map(to_rect)) {
-                (Some(a), Some(b)) => {
-                    let x0 = a.x.min(b.x);
-                    let y0 = a.y.min(b.y);
-                    let x1 = (a.x + a.w as i32).max(b.x + b.w as i32);
-                    let y1 = (a.y + a.h as i32).max(b.y + b.h as i32);
-                    let union = Rect {
-                        x: x0,
-                        y: y0,
-                        w: (x1 - x0) as u32,
-                        h: (y1 - y0) as u32,
-                    };
-                    if union.w * union.h <= (a.w * a.h + b.w * b.h) * 2 {
-                        present_rect(c.shared_back_handle, back, bw, bh, union, &mut self.present, performance)
-                    } else {
-                        present_rect(c.shared_back_handle, back, bw, bh, a, &mut self.present, performance)
-                            && present_rect(c.shared_back_handle, back, bw, bh, b, &mut self.present, performance)
-                    }
+            let mut batch=plan::PresentBatch::default();
+            let bounded = match (old_cursor.map(to_rect),new_cursor.map(to_rect)){
+                (Some(a),Some(b))=>{
+                    let x0=a.x.min(b.x);let y0=a.y.min(b.y);
+                    let x1=(a.x+a.w as i32).max(b.x+b.w as i32);
+                    let y1=(a.y+a.h as i32).max(b.y+b.h as i32);
+                    let union=Rect{x:x0,y:y0,w:(x1-x0)as u32,h:(y1-y0)as u32};
+                    if u64::from(union.w)*u64::from(union.h)
+                        <=(u64::from(a.w)*u64::from(a.h)+u64::from(b.w)*u64::from(b.h))*2{
+                        batch.add(union,bw,bh)
+                    }else{batch.add(a,bw,bh)&&batch.add(b,bw,bh)}
                 }
-                (Some(r), None) | (None, Some(r)) => {
-                    present_rect(c.shared_back_handle, back, bw, bh, r, &mut self.present, performance)
-                }
-                (None, None) => true,
+                (Some(r),None)|(None,Some(r))=>batch.add(r,bw,bh),
+                (None,None)=>true,
             };
-            if !ok {
-                self.cursor_ready = false;
+            if !bounded || !present_regions(c.shared_back_handle,back,bw,bh,&batch,&mut self.present,performance){
+                self.cursor_ready=false;
                 return Composition::Full;
+            }
+            if c.trace&&c.shared_back_handle.is_some()&&batch.len()>1{
+                libdunit::println(&alloc::format!("[DAMAGE] shared batch regions={} pixels={}",batch.len(),batch.pixels()));
             }
             self.cursor_rect = new_cursor;
             self.cursor_pos = c.mouse;
@@ -403,6 +389,19 @@ impl Cache {
             return Composition::Idle;
         }
         let old_cursor = self.cursor_rect;
+        // Bound and validate the entire publication before touching the back
+        // buffer. Both client patches and cursor damage use the same result.
+        let mut batch=plan::PresentBatch::default();
+        for copy in p.copies {
+            if !batch.add(copy.destination,bw,bh){
+                self.cursor_ready=false;return Composition::Full;
+            }
+        }
+        if cursor_changed {
+            for r in [old_cursor.map(to_rect),new_cursor.map(to_rect)].into_iter().flatten(){
+                if !batch.add(r,bw,bh){self.cursor_ready=false;return Composition::Full;}
+            }
+        }
         if let Some(old) = old_cursor {
             crate::cursor::restore_under(back, bw, old, &self.cursor_under);
         }
@@ -445,24 +444,12 @@ impl Cache {
         } else {
             self.cursor_under.clear();
         }
-        for copy in p.copies {
-            if !present_rect(c.shared_back_handle, back, bw, bh, copy.destination, &mut self.present, performance) {
-                self.cursor_ready = false;
-                return Composition::Full;
-            }
+        if !present_regions(c.shared_back_handle,back,bw,bh,&batch,&mut self.present,performance){
+            self.cursor_ready=false;
+            return Composition::Full;
         }
-        if cursor_changed {
-            for r in [old_cursor.map(to_rect), new_cursor.map(to_rect)]
-                .into_iter()
-                .flatten()
-            {
-                if !p.copies.iter().any(|cp| rect_contains(cp.destination, r))
-                    && !present_rect(c.shared_back_handle, back, bw, bh, r, &mut self.present, performance)
-                {
-                    self.cursor_ready = false;
-                    return Composition::Full;
-                }
-            }
+        if c.trace&&c.shared_back_handle.is_some()&&batch.len()>1{
+            libdunit::println(&alloc::format!("[DAMAGE] shared batch regions={} pixels={}",batch.len(),batch.pixels()));
         }
         self.cursor_rect = new_cursor;
         self.cursor_pos = c.mouse;
@@ -474,7 +461,7 @@ impl Cache {
                 libdunit::println(&alloc::format!(
                     "[DAMAGE] partial composed={} presented={} texture={} screen={}",
                     p.pixels,
-                    p.pixels,
+                    batch.pixels(),
                     texture,
                     bw * bh
                 ));

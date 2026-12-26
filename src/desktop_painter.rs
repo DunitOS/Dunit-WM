@@ -1392,11 +1392,15 @@ pub(super) fn paint(c: Context<'_>) -> bool {
         let perf_present = performance.stamp();
         present_result = libdunit::display_present_shared(handle, fb.width, fb.height, &[], None);
         performance.present(perf_present, pixels, present_result == 0);
-        retired_shared = present_result == libdunit::EOPNOTSUPP;
+        // The entire CPU frame is ready. Any shared failure may try the
+        // ordinary framebuffer, but only a successful full present can
+        // retire the hardware path. Never expose a stale partial scanout.
+        retired_shared = present_result != 0;
     }
     if shared_back_handle.is_none() || retired_shared {
-        // A newly published independent framebuffer has no prior desktop
-        // pixels. Blit the whole composed frame once, not only new damage.
+        // A different scanout backing may have no prior desktop pixels.
+        // Blit the whole composed frame once, not only new damage. The
+        // framebuffer syscall still enforces the display lease/backend.
         let bytes = unsafe { core::slice::from_raw_parts(back.as_ptr() as *const u8, back.len() * 4) };
         let perf_present = performance.stamp();
         present_result = libdunit::fb_present(bytes, fb.width, fb.height, 0, 0);

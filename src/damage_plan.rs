@@ -154,6 +154,71 @@ fn plan_copies(
     Some((pixels, occluded_pixels))
 }
 
+/// Existing DisplayPresentShared ABI permits at most 16 rectangles. An empty
+/// list means a FULL transfer there, so an empty retained plan never calls it.
+const MAX_PRESENT_REGIONS: usize = 16;
+#[derive(Default)]
+pub(crate) struct PresentBatch {
+    rects: [[u32; 4]; MAX_PRESENT_REGIONS],
+    len: usize,
+}
+
+pub(crate) enum Submission<'a> {
+    Shared { rects: &'a [[u32; 4]], pixels: u64 },
+    Legacy([u32; 4]),
+}
+
+fn wire_contains(a:[u32;4],b:[u32;4])->bool{
+    a[0]<=b[0]&&a[1]<=b[1]
+        && u64::from(a[0])+u64::from(a[2])>=u64::from(b[0])+u64::from(b[2])
+        && u64::from(a[1])+u64::from(a[3])>=u64::from(b[1])+u64::from(b[3])
+}
+impl PresentBatch {
+    pub fn len(&self)->usize{self.len}
+    pub fn pixels(&self)->u64 {
+        // Viewport extents are validated by add; use wide saturating sum
+        // for even a synthetic host input at maximum u32 geometry.
+        self.rects[..self.len].iter().fold(0u64,|sum,r|
+            sum.saturating_add(u64::from(r[2])*u64::from(r[3])))
+    }
+    /// Accumulate the EXACT visible regions from the finished CPU image.
+    /// Drop only duplicates/fully contained rectangles; do not bridge holes
+    /// or silently truncate an overflowing list. Caller falls back to full.
+    pub fn add(&mut self,r:Rect,width:usize,height:usize)->bool{
+        if r.w==0||r.h==0{return true;}
+        let (Ok(x),Ok(y))=(u32::try_from(r.x),u32::try_from(r.y))else{return false;};
+        let Some(right)=x.checked_add(r.w)else{return false;};
+        let Some(bottom)=y.checked_add(r.h)else{return false;};
+        if right as usize>width||bottom as usize>height{return false;}
+        let rect=[x,y,r.w,r.h];
+        if self.rects[..self.len].iter().any(|&a|wire_contains(a,rect)){return true;}
+        // No changes to the batch on an invalid/overflow request.
+        let remaining=self.rects[..self.len].iter().filter(|&&a|!wire_contains(rect,a)).count();
+        if remaining==MAX_PRESENT_REGIONS{return false;}
+        let mut n=0;
+        for i in 0..self.len{
+            let a=self.rects[i];
+            if !wire_contains(rect,a){self.rects[n]=a;n+=1;}
+        }
+        self.rects[n]=rect;self.len=n+1;
+        true
+    }
+    /// A shared submission either succeeds as one request or reports failure
+    /// to the full compositor. NEVER switch to the kernel framebuffer with
+    /// only a partial image after any shared error. The caller owns a complete
+    /// CPU repaint and may safely transition on a successful full present.
+    pub fn dispatch(&self,shared:bool,mut submit:impl FnMut(Submission<'_>)->bool)->bool{
+        if self.len==0{return true;}
+        if shared{
+            return submit(Submission::Shared{rects:&self.rects[..self.len],pixels:self.pixels()});
+        }
+        for &rect in &self.rects[..self.len]{
+            if !submit(Submission::Legacy(rect)){return false;}
+        }
+        true
+    }
+}
+
 pub fn apply(
     copy: Copy,
     source: &[u32],
@@ -463,6 +528,100 @@ mod tests {
         let p=planner.plan(&[lower,upper],&both,&[],40,40).unwrap();
         assert_eq!((p.pixels,p.occluded_pixels),(6,12));
         assert_eq!(p.copies.len(),1);assert_eq!(p.copies[0].surface,1);
+    }
+
+    #[test]
+    fn exact_mixed_client_cursor_regions_are_one_shared_submission() {
+        let mut batch=PresentBatch::default();
+        for r in [Rect{x:2,y:1,w:3,h:2},Rect{x:10,y:5,w:2,h:3},
+            Rect{x:0,y:0,w:1,h:2},Rect{x:14,y:8,w:1,h:1}]{
+            assert!(batch.add(r,16,10));
+        }
+        // A cursor rectangle already covered by client damage never adds
+        // a second transfer. Holes between disjoint rects are not widened.
+        assert!(batch.add(Rect{x:3,y:1,w:1,h:1},16,10));
+        assert_eq!((batch.len(),batch.pixels()),(4,15));
+        let before=alloc::vec![0xff010203;160];
+        let mut expected=before.clone();
+        // Independent fully composed final CPU image, not generated from
+        // the batch under test.
+        for (i,pixel) in expected.iter_mut().enumerate(){
+            let(x,y)=(i%16,i/16);
+            if ((2..5).contains(&x)&&(1..3).contains(&y))
+                ||((10..12).contains(&x)&&(5..8).contains(&y))
+                ||(x==0&&y<2)||(x==14&&y==8){
+                *pixel=0xff705030+i as u32;
+            }
+        }
+        let mut shown=before;
+        let mut calls=0;
+        assert!(batch.dispatch(true,|call|{
+            calls+=1;
+            let Submission::Shared{rects,pixels}=call else{panic!("one shared call")};
+            assert_eq!(rects.len(),4);assert_eq!(pixels,15);
+            for &[x,y,w,h] in rects {
+                for yy in y..y+h{
+                    let start=(yy*16+x)as usize;
+                    shown[start..start+w as usize].copy_from_slice(&expected[start..start+w as usize]);
+                }
+            }
+            true
+        }));
+        assert_eq!(calls,1);assert_eq!(shown,expected);
+        assert_eq!(shown[4*16+7],0xff010203,"no damage widening");
+        let mut calls=0;
+        assert!(batch.dispatch(false,|call|{
+            calls+=1;
+            let Submission::Legacy([_,_,w,h])=call else{panic!("ordinary legacy")};
+            assert!(w>0&&h>0);true
+        }));
+        assert_eq!(calls,4);
+    }
+    #[test]
+    fn failed_shared_partial_never_switches_to_stale_legacy_buffer() {
+        let mut batch=PresentBatch::default();
+        let patch=Rect{x:3,y:3,w:2,h:2};
+        assert!(batch.add(patch,8,8));
+        let mut legacy_calls=0;
+        let mut shared_calls=0;
+        assert!(!batch.dispatch(true,|submission|{
+            match submission {
+                Submission::Shared{..}=>{shared_calls+=1;false},
+                Submission::Legacy(_)=>{legacy_calls+=1;true}
+            }
+        }));
+        assert_eq!((shared_calls,legacy_calls),(1,0));
+        // A separate framebuffer was never populated with the previous
+        // shared scene. The old partial fallback would report success
+        // while many displayed pixels stayed stale. Only full is correct.
+        let mut final_image=alloc::vec![0xff445566u32;64];
+        let mut old_fallback=alloc::vec![0xff000000u32;64];
+        for y in 3..5 {for x in 3..5{
+            let i=y*8+x;final_image[i]=0xffaabbcc;
+            old_fallback[i]=final_image[i];
+        }}
+        assert_ne!(old_fallback,final_image);
+        old_fallback.copy_from_slice(&final_image);
+        assert_eq!(old_fallback,final_image);
+    }
+    #[test]
+    fn batch_bound_and_geometry_rejections_are_transactional() {
+        let mut batch=PresentBatch::default();
+        assert!(batch.dispatch(true,|_|panic!("empty shared array requests full")));
+        for x in 0..16 {assert!(batch.add(Rect{x,y:0,w:1,h:1},32,8));}
+        let before=batch.rects;
+        assert!(!batch.add(Rect{x:16,y:0,w:1,h:1},32,8));
+        assert!(!batch.add(Rect{x:-1,y:0,w:1,h:1},32,8));
+        assert!(!batch.add(Rect{x:31,y:0,w:2,h:1},32,8));
+        assert_eq!(batch.rects,before);assert_eq!(batch.len(),16);
+        // Containing a group of already accepted rectangles safely frees
+        // slots without painting more than the explicitly added new region.
+        assert!(batch.add(Rect{x:0,y:0,w:16,h:1},32,8));
+        assert_eq!((batch.len(),batch.pixels()),(1,16));
+        assert!(batch.add(Rect{x:20,y:3,w:2,h:2},32,8));
+        let mut calls=0;
+        assert!(!batch.dispatch(false,|_|{calls+=1;false}));
+        assert_eq!(calls,1);
     }
 
 }

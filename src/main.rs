@@ -1766,7 +1766,10 @@ fn run_desktop_session(
                     cursor_under: &mut damage_cache.cursor_under,
                 });
                 if retired_shared {
-                    scanout.retire_hardware_path(&mut damage_cache);
+                    if !scanout.retire_hardware_path(&mut damage_cache) {
+                        libdunit::println("gui_server: FAIL retire hardware cursor");
+                        libdunit::exit(1);
+                    }
                     #[cfg(feature="private-g3-glass")]
                     libdunit::println("[G3-RECOVERY] compositor full legacy present; software cursor next frame");
                 } else {
