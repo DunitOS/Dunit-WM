@@ -123,9 +123,10 @@ fn present_rect(
         let rect = [[r.x as u32, r.y as u32, r.w, r.h]];
         let res = libdunit::display_present_shared(handle, bw as u32, bh as u32, &rect, None);
         performance.present(perf_present, (r.w as u64) * (r.h as u64), res == 0);
-        if res == 0 {
-            return true;
-        }
+        if res == 0 { return true; }
+        // A legacy-only recovery must begin with a full scene. The caller
+        // already turns a failed partial present into full composition.
+        if res == libdunit::EOPNOTSUPP { return false; }
     }
     scratch.clear();
     for y in r.y as usize..r.y as usize + r.h as usize {

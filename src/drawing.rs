@@ -638,9 +638,66 @@ pub(super) fn draw_text_ttf_alpha_clipped(
     x + round_i32(adv)
 }
 
+// Opt-in G3 experiment: complete small cards, not tiled large panels. The
+// native fixed shader only reads its own immutable tile (edge clamp), unlike
+// the CPU filter's full external halo. Do not select this for normal desktop
+// builds or claim output parity. CPU handles every unsupported or failed case.
+#[cfg(feature="private-g3-glass")]
+fn try_gpu_card(
+    buf:&mut[u32],bw:usize,bh:usize,r:(i32,i32,i32,i32),radius:i32,
+    blur:i32,iters:i32,glass:dunit_style::shell::GlassMaterial,a:&mut Vec<u32>,
+)->bool{
+    use core::sync::atomic::{AtomicU8,Ordering};
+    static STATE:AtomicU8=AtomicU8::new(0);
+    // Only opt into supported material values, not silent clamps.
+    let(x,y,w,h)=r;
+    if !glass.physical()||x<0||y<0||w<=0||h<=0||w>127||h>127||
+        (x as usize).checked_add(w as usize).is_none_or(|v|v>bw)||
+        (y as usize).checked_add(h as usize).is_none_or(|v|v>bh)||
+        bw.checked_mul(bh).is_none_or(|n|n>buf.len())||
+        radius<0||radius>64||radius>w.min(h)/2||blur<0||blur>8||iters>1||(blur>0&&iters!=1)||
+        glass.refraction<0||glass.refraction>16{return false;}
+    if STATE.load(Ordering::Acquire)==2{return false;}
+    let limits=match libdunit::display_gpu::glass_query(){
+        Ok(limits)=>limits,
+        Err(_)=>{STATE.store(2,Ordering::Release);return false;}
+    };
+    if w as u16>limits.max_width||h as u16>limits.max_height{return false;}
+    let n=w as usize*h as usize;
+    if a.len()<n {
+        if a.try_reserve(n-a.len()).is_err(){return false;}
+        a.resize(n,0);
+    }
+    for dy in 0..h as usize {
+        let start=(y as usize+dy)*bw+x as usize;
+        a[dy*w as usize..(dy+1)*w as usize].copy_from_slice(&buf[start..start+w as usize]);
+    }
+    // Existing compositor tint/children still own color and content layers.
+    // GPU adds its own approximate bezel reflection before the normal WM
+    // tint/glint. This experimental pass is intentionally not pixel parity.
+    let start=crate::frame_runtime::monotonic_ns().ok();
+    let status=libdunit::display_gpu::glass(w as u32,h as u32,radius as u32,
+        blur as u32,glass.refraction as u32,0,&mut a[..n]);
+    let end=crate::frame_runtime::monotonic_ns().ok();
+    if status!=0 {STATE.store(2,Ordering::Release);return false;}
+    for dy in 0..h as usize {
+        let start=(y as usize+dy)*bw+x as usize;
+        buf[start..start+w as usize].copy_from_slice(&a[dy*w as usize..(dy+1)*w as usize]);
+    }
+    if STATE.swap(1,Ordering::AcqRel)==0 {
+        libdunit::println("[G3-SHADER] composed complete small card; experimental");
+        if let (Some(a),Some(b))=(start,end) {
+            libdunit::println(&alloc::format!("[G3-SHADER] {}x{} card submit+readback ns={}",w,h,b.saturating_sub(a)));
+        }
+    }
+    true
+}
+
 /// Optical alterations are independent of the existing Blur toggle.
 pub(super) fn glass_backdrop(buf:&mut[u32],bw:usize,bh:usize,r:(i32,i32,i32,i32),
     radius:i32,blur:i32,iters:i32,glass:dunit_style::shell::GlassMaterial,a:&mut Vec<u32>,b:&mut Vec<u32>) {
+    #[cfg(feature="private-g3-glass")]
+    if try_gpu_card(buf,bw,bh,r,radius,blur,iters,glass,a){return;}
     let m=crate::liquid_glass::Material::from_style(glass);
     if !crate::liquid_glass::refract(buf,bw,bh,r,radius,m,blur,iters,a,b){
         blur_rounded_region(buf,bw,bh,r.0,r.1,r.2,r.3,blur,iters,radius,a,b);

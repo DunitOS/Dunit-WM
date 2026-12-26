@@ -188,7 +188,9 @@ pub(super) fn notif_blockers_and_sig(
     (blockers, sig, animating)
 }
 
-pub(super) fn paint(c: Context<'_>) {
+/// Returns true only after a full legacy present replaced unsupported shared
+/// scanout. The owner must invalidate hardware cursor/direct-scanout caches.
+pub(super) fn paint(c: Context<'_>) -> bool {
     let Context {
         mut back,
         shared_back_handle,
@@ -1383,18 +1385,23 @@ pub(super) fn paint(c: Context<'_>) {
         cursor_under.clear();
     }
 
-    let perf_present = performance.stamp();
     let pixels = u64::from(fb.width) * u64::from(fb.height);
-    let present_result = if let Some(handle) = shared_back_handle {
-        let res = libdunit::display_present_shared(handle, fb.width, fb.height, &[], None);
-        performance.present(perf_present, pixels, res == 0);
-        res
-    } else {
+    let mut retired_shared = false;
+    let mut present_result = libdunit::EOPNOTSUPP;
+    if let Some(handle) = shared_back_handle {
+        let perf_present = performance.stamp();
+        present_result = libdunit::display_present_shared(handle, fb.width, fb.height, &[], None);
+        performance.present(perf_present, pixels, present_result == 0);
+        retired_shared = present_result == libdunit::EOPNOTSUPP;
+    }
+    if shared_back_handle.is_none() || retired_shared {
+        // A newly published independent framebuffer has no prior desktop
+        // pixels. Blit the whole composed frame once, not only new damage.
         let bytes = unsafe { core::slice::from_raw_parts(back.as_ptr() as *const u8, back.len() * 4) };
-        let res = libdunit::fb_present(bytes, fb.width, fb.height, 0, 0);
-        performance.present_legacy(perf_present, pixels, res == 0, bytes.len(), false);
-        res
-    };
+        let perf_present = performance.stamp();
+        present_result = libdunit::fb_present(bytes, fb.width, fb.height, 0, 0);
+        performance.present_legacy(perf_present, pixels, present_result == 0, bytes.len(), false);
+    }
     if present_result != 0 {
         libdunit::println("gui_server: FAIL framebuffer present");
         libdunit::exit(1);
@@ -1403,4 +1410,5 @@ pub(super) fn paint(c: Context<'_>) {
         libdunit::println("gui_server: desktop ready");
         *desktop_ready_announced = true;
     }
+    retired_shared
 }

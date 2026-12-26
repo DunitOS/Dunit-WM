@@ -32,6 +32,61 @@ pub(super) struct Scanout {
 
 impl Scanout {
     pub fn new(bw: usize, bh: usize, fill: u32, software_only: bool) -> Self {
+        #[cfg(feature="private-g3-probe")]
+        if !software_only {
+            let invalid=libdunit::display_gpu::canary(65,1,0x123456);
+            if invalid==libdunit::EINVAL {
+                libdunit::println("[G3-PROBE] invalid extent rejected");
+            }else{
+                libdunit::println(&alloc::format!("[G3-PROBE] invalid extent unexpected {}",invalid));
+            }
+            match libdunit::display_gpu::query() {
+                Ok(limits)=>{
+                    let w=u32::from(limits.max_width).min(16);
+                    let h=u32::from(limits.max_height).min(16);
+                    for color in [0x00d35127,0x002759bd] {
+                        let status=libdunit::display_gpu::canary(w,h,color);
+                        if status==0 {
+                            libdunit::println(&alloc::format!("[G3-PROBE] GPU verified {}x{} xrgb={:06x}",w,h,color));
+                        }else{
+                            libdunit::println(&alloc::format!("[G3-PROBE] canary failed {}",status));
+                            break;
+                        }
+                    }
+                },
+                Err(e)=>libdunit::println(&alloc::format!("[G3-PROBE] unavailable {}",e)),
+            }
+        }
+        #[cfg(feature="private-g3-probe")]
+        if !software_only {
+            match libdunit::display_gpu::glass_query() {
+                Ok(limits) if limits.max_width>=48 && limits.max_height>=48=>{
+                    let mut tile=alloc::vec![0u32;48*48];
+                    for (i,p) in tile.iter_mut().enumerate(){
+                        let x=i%48;let y=i/48;
+                        *p=0xff000000 | (((x*19+y*13)as u32&255)<<16) |
+                            (((x*7+y*11)as u32&255)<<8) | ((x^y)as u32&255);
+                    }
+                    let source=tile.clone();
+                    let start=crate::frame_runtime::monotonic_ns().ok();
+                    let code=libdunit::display_gpu::glass(48,48,9,2,8,0x33b8d5fa,&mut tile);
+                    let end=crate::frame_runtime::monotonic_ns().ok();
+                    let corners=[0,47,47*48,48*48-1];
+                    if code==0 && corners.iter().all(|&i|tile[i]==source[i])
+                        && tile[23*48+24]!=source[23*48+24] {
+                        let hash=tile.iter().fold(0u64,|acc,&p|acc.rotate_left(7)^u64::from(p));
+                        libdunit::println(&alloc::format!("[G3-SHADER] verified pixels hash={:016x}",hash));
+                        if let (Some(a),Some(b))=(start,end) {
+                            libdunit::println(&alloc::format!("[G3-SHADER] 48x48 submit+readback ns={}",b.saturating_sub(a)));
+                        }
+                    }else{
+                        libdunit::println(&alloc::format!("[G3-SHADER] readback check failed {}",code));
+                    }
+                },
+                Ok(_)=>libdunit::println("[G3-SHADER] extent too small"),
+                Err(e)=>libdunit::println(&alloc::format!("[G3-SHADER] unavailable {}",e)),
+            }
+        }
         let pixels = bw.saturating_mul(bh);
         let bytes = pixels.saturating_mul(4);
         let mut shared_back = None;
@@ -79,7 +134,20 @@ impl Scanout {
     }
 
     pub fn shared_back_handle(&self) -> Option<u32> {
-        self.shared_back.as_ref().map(|b| b.handle)
+        if self.hw_present_active { self.shared_back.as_ref().map(|b| b.handle) } else { None }
+    }
+
+    /// The kernel recovered a legacy-only scanout. Keep the existing mapped
+    /// shared allocation solely as a CPU back buffer; stop importing it or
+    /// caching hardware cursor state from the retired VirtIO generation.
+    pub fn retire_hardware_path(&mut self, damage: &mut crate::damage_runtime::Cache) {
+        self.hw_present_active = false;
+        self.hw_cursor_active = false;
+        self.hw_cursor_probed = true;
+        self.last_cursor = None;
+        self.direct_active = false;
+        self.direct_last = None;
+        damage.invalidate();
     }
 
     pub fn back_mut<'a>(&'a mut self, fallback: &'a mut Vec<u32>) -> &'a mut [u32] {
@@ -168,13 +236,16 @@ impl Scanout {
             return false;
         };
         let w = &wins[wi];
-        let (v, _, _) = window_effects.visual(w, now, theme, effects);
+        let (v, _, shape) = window_effects.visual(w, now, theme, effects);
         let alpha = (crate::animation::progress(now, w.born, duration, false)
             * window_effects.alpha(w.pid, now)
             / 255
             * w.opacity as u32
             / 255) as i32;
-        if w.motion.is_some()
+        // Scanout has no mask plane: even an otherwise eligible borderless
+        // window needs composition when its client silhouette is rounded.
+        if (shape.round_window_content && shape.corner_radius > 0)
+            || w.motion.is_some()
             || w.format != FORMAT_XRGB8888
             || alpha != 255
             || v.cx != 0

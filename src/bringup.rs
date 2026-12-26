@@ -22,6 +22,15 @@ pub(super) fn start(
 
     // 2) Acquire the exclusive display-master capability (kernel syscall 53).
     //    A single GUI server owns the display; a second acquire would fail.
+    #[cfg(feature="private-g3-probe")]
+    {
+        let q=libdunit::display_gpu::query();
+        if q==Err(libdunit::EACCES) {
+            libdunit::println("[G3-PROBE] pre-lease query denied");
+        }else{
+            libdunit::println(&alloc::format!("[G3-PROBE] pre-lease query unexpected {:?}",q));
+        }
+    }
     let display = libdunit::handle_display_acquire();
     if display > 0 {
         libdunit::println("gui_server: display master acquired");

@@ -1694,7 +1694,7 @@ fn run_desktop_session(
             let full = matches!(comp, damage_runtime::Composition::Full);
             performance.composition(!full,damage_blocked);
             if full {
-                desktop_painter::paint(desktop_painter::Context {
+                let retired_shared = desktop_painter::paint(desktop_painter::Context {
                     back: back_slice,
                     shared_back_handle,
                     bw,
@@ -1764,7 +1764,13 @@ fn run_desktop_session(
                     cursor_rect: &mut damage_cache.cursor_rect,
                     cursor_under: &mut damage_cache.cursor_under,
                 });
-                damage_cache.mark_cursor(mx, my, sw_cursor);
+                if retired_shared {
+                    scanout.retire_hardware_path(&mut damage_cache);
+                    #[cfg(feature="private-g3-glass")]
+                    libdunit::println("[G3-RECOVERY] compositor full legacy present; software cursor next frame");
+                } else {
+                    damage_cache.mark_cursor(mx, my, sw_cursor);
+                }
             }
             comp
         };
