@@ -82,6 +82,71 @@ pub(super) fn reap(
     }
 }
 
+/// Reconcile the native shell's live mapped windows after the IPC pump and
+/// before reload, layout, focus, hit tests or painting. Park the Win itself so
+/// SDK surface recreation retains its position, stacking and window policy;
+/// never confuse a user-closed window with a temporarily suspended one.
+pub(super) fn reconcile_surfaces(
+    clients: &mut [ClientState],
+    wins: &mut [Win],
+    drag: &mut Option<Capture>,
+    pressed_win: &mut Option<usize>,
+    input_focus: &mut Option<usize>,
+    switcher: &mut Switcher,
+    keyboard: &mut crate::input_lifecycle::Lifecycle,
+    pointer_modes: &mut crate::pointer_runtime::Runtime,
+    effects: &mut crate::window_effects::Effects,
+    now: u64,
+) -> bool {
+    let mut reset_motion = false;
+    for ci in 0..clients.len() {
+        let pid = clients[ci].pid;
+        let window = wins.iter().position(|w| w.pid == pid);
+        if core::mem::take(&mut clients[ci].surface_lost) {
+            if let Some(wi) = window {
+                if wins[wi].alive {
+                    clients[ci].surface_suspended = true;
+                    wins[wi].alive = false;
+                    wins[wi].buf_ptr = core::ptr::null();
+                    wins[wi].buf_size = 0;
+                    wins[wi].motion = None;
+                    effects.surface_lost(pid);
+                    switcher.cancel();
+                }
+            }
+            // Cancel even an unmap+remap within one pump. A held press/key
+            // cannot be inherited by a new surface merely because PID is same.
+            let owned_mode = pointer_modes.surface_lost(clients, pid);
+            if let Some(wi) = window {
+                if drag.is_some_and(|capture| capture.window() == wi) {
+                    *drag = None;
+                    reset_motion = true;
+                }
+                let had_pointer = *pressed_win == Some(wi) || *input_focus == Some(wi);
+                if had_pointer && !owned_mode {
+                    send_retired_input(&clients[ci], IN_LEAVE, 0, 0, 0);
+                }
+                if *pressed_win == Some(wi) { *pressed_win = None; }
+                if *input_focus == Some(wi) { *input_focus = None; }
+                reset_motion |= had_pointer || owned_mode;
+            }
+            if keyboard.current() == Some(pid) {
+                keyboard.focus(None);
+                send_retired_input(&clients[ci], IN_FOCUS_OUT, 0, 0, 0);
+            }
+        }
+        if clients[ci].surface_suspended && clients[ci].ready && !clients[ci].buf_ptr.is_null() {
+            if let Some(wi) = window {
+                wins[wi].alive = true;
+                // Give a fresh native view its own Lua/animation generation.
+                wins[wi].born = now.max(wins[wi].born.saturating_add(1));
+                clients[ci].surface_suspended = false;
+            }
+        }
+    }
+    reset_motion
+}
+
 impl Environment<'_> {
     pub(super) fn create_session(
         &self,
@@ -108,6 +173,8 @@ impl Environment<'_> {
             // client can legally destroy/recreate its surface during resize
             // recovery; never carry its old window-created bit across modes.
             clients[i].win_created = false;
+            clients[i].surface_lost = false;
+            clients[i].surface_suspended = false;
             if !(clients[i].presented || clients[i].ready) || clients[i].buf_ptr.is_null() {
                 clients[i].presented = false;
                 continue;

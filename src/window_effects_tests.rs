@@ -112,6 +112,44 @@ fn snapshots_survive_client_buffer_retirement_and_reverse(){
     frame.fill(0);f.paint(&mut frame,16,16,1000,0);assert!(frame.iter().all(|p|*p==0));
 }
 #[test]
+fn unmap_discards_only_its_snapshot_and_geometry_style_tracks() {
+    use lua_policy::Property::{Opacity, X};
+    let pixels = [0xff123456u32; 4];
+    let other_pixels = [0xffabcdefu32; 4];
+    let mut w = window();
+    w.buf_ptr = pixels.as_ptr() as *const u8; w.buf_size = 16;
+    let mut other = w.clone();
+    other.pid = 2; other.cx = 8; other.buf_ptr = other_pixels.as_ptr() as *const u8;
+    let theme = Theme::default(); let fx = Effects::default();
+    let style = window_effects::PaintStyle {
+        visuals: &skin(), theme: &theme, layout: &Layout, effects: &fx,
+        font: None, apps: &Applications,
+    };
+    let mut effects = window_effects::Effects::new();
+    for win in [&w, &other] {
+        effects.start(win, &[], 0, 0, win.outer(), 0, 100,
+            animation::Effect::Fade, animation::Easing::linear(), true, &style);
+        assert!(effects.scalar(win.pid, Opacity, 0, 100, 65535, 32768, animation::Easing::linear()));
+        assert!(effects.scalar(win.pid, X, 0, 100, win.cx as i64, win.cx as i64 + 4, animation::Easing::linear()));
+        assert!(effects.covers(win.pid, 1));
+    }
+    effects.surface_lost(w.pid);
+    effects.surface_lost(w.pid); // retry must not affect its neighbour
+    assert!(!effects.covers(w.pid, 1));
+    assert_eq!(effects.snapshot_geometry(w.pid), None);
+    assert_eq!(effects.alpha(w.pid, 100), 255);
+    assert_eq!(effects.input_geometry(&w, 100).cx, w.cx);
+    assert!(effects.covers(other.pid, 1));
+    assert!(effects.snapshot_geometry(other.pid).is_some());
+    assert_eq!(effects.alpha(other.pid, 100), 127);
+    assert_eq!(effects.input_geometry(&other, 100).cx, other.cx + 4);
+    let mut frame = [0u32; 16 * 16];
+    effects.paint(&mut frame, 16, 16, 25, 0);
+    assert!(frame.iter().all(|pixel| pixel & 0x00ff_ffff != 0x123456));
+    assert!(frame.iter().any(|pixel| pixel & 0x00ff_ffff == 0xabcdef));
+}
+
+#[test]
 fn completed_minimize_retained_only_for_live_minimized_window(){
     let pixels=alloc::vec![0xff123456u32;4];let mut w=window();w.buf_ptr=pixels.as_ptr()as *const u8;w.buf_size=16;
     let theme=Theme::default();let fx=Effects::default();

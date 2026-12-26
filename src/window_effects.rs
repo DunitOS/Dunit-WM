@@ -119,6 +119,12 @@ impl Effects {
         self.alpha
             .retain(|a| wins.iter().any(|w| w.pid == a.pid && w.alive));
     }
+    /// Unlike a user close animation, an explicitly unmapped protocol
+    /// surface has no drawable snapshot or running visual track.
+    pub fn surface_lost(&mut self, pid: u32) {
+        self.snapshots.retain(|snapshot| snapshot.pid != pid);
+        self.alpha.retain(|track| track.pid != pid);
+    }
     pub fn clear(&mut self) {
         self.snapshots.clear();
         self.alpha.clear();

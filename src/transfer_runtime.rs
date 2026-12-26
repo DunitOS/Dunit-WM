@@ -71,6 +71,17 @@ impl Runtime {
         self.broker.focus(focus);
         self.capture = capture;
     }
+    /// Revoke the seat-derived part of transfer authority as soon as the
+    /// authenticated client has no mapped surface. Clipboard ownership is not
+    /// destroyed merely because its still-connected owner is hidden.
+    pub fn surface_lost(&mut self, pid: u32) {
+        if self.broker.focused(pid) { self.broker.focus(None); }
+        if self.capture == Some(pid) { self.capture = None; }
+        if self.press.is_some_and(|(owner, _, _)| owner == pid) { self.press = None; }
+        if self.active().is_some_and(|(_, source, target, _)| source == pid || target == Some(pid)) {
+            self.cancel();
+        }
+    }
     pub fn dragging(&self) -> bool {
         self.broker.dragging()
     }

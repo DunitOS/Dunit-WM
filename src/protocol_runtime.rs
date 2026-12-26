@@ -427,6 +427,16 @@ pub(super) fn send_pointer(clients: &mut [ClientState], pid: u32, kind: u8,
     send_input(clients, pid, kind, x, y, value);
 }
 
+/// Terminal input for an invalidated surface generation must not wait for
+/// another presentation: the peer may never map again. Use the same feature
+/// projection as normal native input and its existing wire representation.
+pub(super) fn send_retired_input(client: &ClientState, kind: u8, x: i32, y: i32, value: u32) {
+    let input = gui_protocol_v1::control::Input { kind, x, y, value };
+    if let Some(input) = input.for_features(client.features) {
+        libdunit::ipc_send(client.pid, &input.encode());
+    }
+}
+
 /// Send one input control message to a client.
 pub(super) fn send_input(clients: &mut [ClientState], pid: u32, kind: u8, lx: i32, ly: i32, button: u32) {
     let input = gui_protocol_v1::control::Input {
@@ -440,7 +450,9 @@ pub(super) fn send_input(clients: &mut [ClientState], pid: u32, kind: u8, lx: i3
     if client.buffers.frame.is_none() {
         // An unmapped surface has no pointer/key target, but close still needs
         // to terminate an idle client without waiting for a remap.
-        if matches!(kind,IN_QUIT|IN_FOCUS_OUT) { libdunit::ipc_send(pid, &input.encode()); }
+        if matches!(kind,IN_QUIT|IN_FOCUS_OUT|gui_protocol_v1::control::IN_POINTER_MODE) {
+            libdunit::ipc_send(pid, &input.encode());
+        }
         return;
     }
     if !client.presented {
@@ -492,6 +504,10 @@ pub(super) struct ClientState {
     // so it is safe to blit; `win_created` once it owns a Win in the model.
     pub(super) ready: bool,
     pub(super) win_created: bool,
+    /// Latch map loss even if the client recreates within a single IPC batch.
+    pub(super) surface_lost: bool,
+    /// Existing shell model is parked, not closed or removed from its z-order.
+    pub(super) surface_suspended: bool,
     pub(super) placement: Option<Placement>,
     /// Index into the live application registry (`settings::Applications.apps`)
     /// of the app this client runs (0xFF = unknown/not registered), used to draw
@@ -527,10 +543,20 @@ impl ClientState {
             format: FORMAT_XRGB8888,
             ready: false,
             win_created: false,
+            surface_lost: false,
+            surface_suspended: false,
             placement: None,
             app: 0xFF,
             ws: 0,
         }
+    }
+
+    fn lose_surface(&mut self) {
+        self.surface_lost = true;
+        self.ready = false;
+        self.presented = false;
+        self.dirty = None;
+        self.pending_inputs.clear();
     }
 }
 
@@ -545,6 +571,9 @@ pub(super) fn dispatch_client_payload(
     if dunit_transfer::Message::is_message(payload){transfers.packet(c.pid,payload,attachment,now);return;}
     if attachment.is_some(){return;}
     handle_client_payload(server,c,payload,reload,notify_out);
+    // The next packet in this same pump must not inherit capture or transfer
+    // focus from a retired mapped surface.
+    if c.surface_lost { transfers.surface_lost(c.pid); }
     transfers.peer(c.pid,c.features&gui_protocol_v1::wire::FEATURE_DATA_TRANSFER!=0);
 }
 
@@ -585,6 +614,7 @@ pub(super) fn handle_client_payload(
         .and_then(|op|Request::decode(op,&payload[gui_protocol_v1::wire::HEADER_LEN..]).ok());
     let importing=matches!(request,Some(Request::ImportBuffer{..}));
     let cap=if importing {c.buffers.capability(header.object)}else{None};
+    let was_active=server.negotiated_features(c.conn).is_some();
     let replies=server.deliver(c.conn,payload,cap);
     c.features=server.negotiated_features(c.conn).unwrap_or(0);
     let accepted=replies.iter().any(|reply| {
@@ -598,9 +628,16 @@ pub(super) fn handle_client_payload(
         match request {
             Some(Request::CreateSurface{..})=>{c.surface=header.object;c.presented=false;},
             Some(Request::DestroyBuffer)=>c.buffers.destroy(header.object),
-            Some(Request::Disconnect)=>c.buffers.clear(),
+            Some(Request::DestroySurface) if header.object == c.surface => c.surface=0,
             _=>{}
         }
+    }
+    // A disconnected or fatally closed active connection cannot recommit.
+    // Retire its mappings now, not only when the process later exits.
+    if was_active && server.negotiated_features(c.conn).is_none() {
+        if c.buffers.frame.is_some() { c.lose_surface(); }
+        c.buffers.clear();
+        c.surface=0;
     }
     refresh_client(server,c);
     for reply in &replies { libdunit::ipc_send(c.pid,reply); }
@@ -634,6 +671,8 @@ pub(super) fn refresh_client(server:&Server,c:&mut ClientState) {
         }
         c.surf_w=frame.width;c.surf_h=frame.height;c.format=frame.format;
         c.ready=true;
+    } else if old.is_some() {
+        c.lose_surface();
     }
 
 }

@@ -517,13 +517,25 @@ fn run_desktop_session(
         let animation_now = animation_clock.unwrap_or(previous_animation_time);
         // Finish client handshakes without blocking desktop rendering.
         let perf_pump = performance.stamp();
-        transfers.input(keyboard_lifecycle.current(),pressed_win.filter(|i|wins[*i].alive&&pointer.state.left()).map(|i|wins[i].pid));
+        // Idle pacing may already have drained an unmap. Do not revive its
+        // old transfer focus/capture before this frame reconciles the Win.
+        let mapped = |pid| clients.iter().any(|c| c.pid == pid && c.buffers.frame.is_some() && !c.surface_lost);
+        transfers.input(keyboard_lifecycle.current().filter(|&pid| mapped(pid)),
+            pressed_win.filter(|&wi| wins[wi].alive && pointer.state.left() && mapped(wins[wi].pid))
+                .map(|wi| wins[wi].pid));
         for client in clients.iter(){transfers.peer(client.pid,client.features&gui_protocol_v1::wire::FEATURE_DATA_TRANSFER!=0);}
         transfers.tick(animation_now);
         if let Err(error)=pump_clients(server, clients, &mut reload_requested, &mut notify_requests, &mut performance,transfers,None){
             libdunit::println(&alloc::format!("gui_server: FAIL protocol pump {}",error));libdunit::exit(1);
         }
         performance.finish(performance::Stage::Pump, perf_pump);
+        if window_lifecycle::reconcile_surfaces(clients, &mut wins, &mut drag,
+            &mut pressed_win, &mut input_focus, &mut switcher, &mut keyboard_lifecycle,
+            &mut pointer_modes, &mut effects, animation_now) {
+            last_lx = i32::MIN;
+        }
+        transfers.input(keyboard_lifecycle.current(), pressed_win
+            .filter(|&wi| wins[wi].alive && pointer.state.left()).map(|wi| wins[wi].pid));
 
         // Validate the entire reload candidate before replacing live state.
         let mut ready_reload=None;
@@ -601,8 +613,9 @@ fn run_desktop_session(
                     libdunit::println(
                         "gui_server: [display] changed on reload — re-entering session",
                     );
-                    for win in wins.iter().filter(|w| w.alive) {
+                    for win in &wins {
                         if let Some(client) = clients.iter_mut().find(|c| c.pid == win.pid) {
+                            if !win.alive && !client.surface_suspended { continue; }
                             client.placement = Some(Placement { cx: win.cx, cy: win.cy, size: (win.sw, win.sh),
                                 state: win.state, restore: win.restore, lua_floating: win.lua_floating, st_step: win.st_step,
                                 minimized: win.minimized, ws: win.ws });
@@ -1409,6 +1422,7 @@ fn run_desktop_session(
                 let old=observed.iter().find(|old|old.0==win.pid);
                 let name=match old {
                     None if win.alive=>Some("window_open"),
+                    Some(old) if !old.1&&win.alive=>Some("window_open"),
                     Some(old) if old.1&&!win.alive=>Some("window_close"),
                     Some(old) if old.2!=win.minimized=>Some(if win.minimized{"window_minimize"}else{"window_restore"}),
                     Some(old) if old.3!=WinState::Maximized&&win.state==WinState::Maximized=>Some("window_maximize"),
@@ -1458,7 +1472,9 @@ fn run_desktop_session(
                 for command in commands {desktop_actions::run_lua(command,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});}
                 for mut action in actions {
                 if !fx.anim||animation_clock.is_none(){action.duration_ms=0;}
-                if action.window_id==0{continue;}
+                if action.window_id==0 || clients.iter().any(|c| c.pid==action.window_id && c.surface_suspended) {
+                    continue;
+                }
 
                 let easing=animation::Easing::new(action.curve).unwrap_or_else(|_|animation::Easing::ease_out());
                 if action.property.is_none(){if let Some((source,target))=effects.snapshot_geometry(action.window_id){

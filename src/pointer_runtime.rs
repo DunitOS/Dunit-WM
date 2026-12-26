@@ -43,6 +43,19 @@ impl Runtime {
             notify(clients, pid, 0, PointerMode::Normal, libdunit::EINTR);
         }
     }
+    /// A pending request belongs to the retired surface, even if a fresh
+    /// mapped frame has arrived in the same IPC batch.
+    pub fn surface_lost(&mut self, clients: &mut [ClientState], pid: u32) -> bool {
+        let was_owner = self.owner() == Some(pid);
+        if was_owner { self.revoke(clients); }
+        if let Some(client) = clients.iter_mut().find(|c| c.pid == pid) {
+            if let Some(request) = client.pointer_request.take() {
+                super::send_retired_input(client, IN_POINTER_MODE, request.request as i32,
+                                          libdunit::EINTR as i32, PointerMode::Normal as u32);
+            }
+        }
+        was_owner
+    }
     pub fn reconcile(&mut self, clients: &mut [ClientState], focus: Option<u32>) {
         if let Some(pid) = self.state.reconcile(focus) {
             self.cancelled = true;
