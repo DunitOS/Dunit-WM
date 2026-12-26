@@ -739,7 +739,7 @@ fn run_desktop_session(
         window_lifecycle::Environment {
             apps: &apps, policy: &policy, layout: &ly, skin: &skin, insets: &ins,
             screen: (bw, bh), now: animation_now,
-        }.update(server, clients, &mut wins, &mut z, &mut session);
+        }.update(server, clients, &mut wins, &mut z, &mut session, scripts.enabled);
 
         if apps.self_test {
             desktop_probes::resize(server, clients, &mut wins, bw, bh, &ly, &ins, frame_start);

@@ -104,8 +104,12 @@ impl Environment<'_> {
         let animation_epoch = now;
         let mut offset = 0i32;
         for i in 0..clients.len() {
-            // Rebuild runtime-ready clients as well as startup-presented clients after a modeset.
+            // Win indices/ownership are local to this display session. A
+            // client can legally destroy/recreate its surface during resize
+            // recovery; never carry its old window-created bit across modes.
+            clients[i].win_created = false;
             if !(clients[i].presented || clients[i].ready) || clients[i].buf_ptr.is_null() {
+                clients[i].presented = false;
                 continue;
             }
             let sw = clients[i].surf_w as i32;
@@ -171,32 +175,9 @@ impl Environment<'_> {
                     }
                 }
             }
-            if let Some(p) = clients[i].placement {
-                let win = wins.last_mut().unwrap();
-                let minimum = window_minimum(win, &skin, &policy, &apps);
-                restore_floating_geometry(
-                    server,
-                    clients,
-                    win,
-                    (p.cx, p.cy, p.size.0, p.size.1),
-                    (bw, bh),
-                    &ly,
-                    &ins,
-                    minimum,
-                );
-                win.state = p.state;
-                win.restore = p.restore;
-                win.lua_floating = p.lua_floating;
-                win.st_step = p.st_step;
-                win.st_deadline = None;
-                win.minimized = p.minimized;
-                win.ws = p.ws.min(apps.workspaces.saturating_sub(1));
-                if !scripts_enabled && win.state == WinState::Tiled {
-                    set_window_state(server, clients, win, WinState::Floating, bw, bh, &ly, &ins);
-                } else if win.state == WinState::Maximized {
-                    // Refresh maximized geometry for the new display while preserving its restore snapshot.
-                    set_window_state(server, clients, win, WinState::Maximized, bw, bh, &ly, &ins);
-                }
+            if let Some(placement) = clients[i].placement.take() {
+                self.restore_placement(server, clients, wins.last_mut().unwrap(),
+                                       placement, scripts_enabled);
             }
             clients[i].ready = true;
             clients[i].win_created = true;
@@ -207,6 +188,37 @@ impl Environment<'_> {
         }
     }
 
+    /// Consume the same saved policy regardless of whether a client has a
+    /// committed image at session creation or maps in a later frame.
+    fn restore_placement(
+        &self,
+        server: &mut Server,
+        clients: &mut [ClientState],
+        win: &mut Win,
+        p: Placement,
+        scripts_enabled: bool,
+    ) {
+        let Environment { apps, policy, layout: ly, skin, insets: ins,
+                          screen: (bw, bh), .. } = *self;
+        let minimum = window_minimum(win, skin, policy, apps);
+        restore_floating_geometry(server, clients, win,
+            (p.cx, p.cy, p.size.0, p.size.1), (bw, bh), ly, ins, minimum);
+        win.state = p.state;
+        win.restore = p.restore;
+        win.lua_floating = p.lua_floating;
+        win.st_step = p.st_step;
+        win.st_deadline = None;
+        win.minimized = p.minimized;
+        win.ws = p.ws.min(apps.workspaces.saturating_sub(1));
+        if !scripts_enabled && win.state == WinState::Tiled {
+            set_window_state(server, clients, win, WinState::Floating, bw, bh, ly, ins);
+        } else if win.state == WinState::Maximized {
+            // Refresh maximized geometry for the new display, retaining the
+            // original floating restore snapshot.
+            set_window_state(server, clients, win, WinState::Maximized, bw, bh, ly, ins);
+        }
+    }
+
     pub(super) fn update(
         &self,
         server: &mut Server,
@@ -214,6 +226,7 @@ impl Environment<'_> {
         wins: &mut Vec<Win>,
         z: &mut Vec<usize>,
         mut session: &mut Session,
+        scripts_enabled: bool,
     ) {
         let Environment {
             apps,
@@ -273,7 +286,12 @@ impl Environment<'_> {
                     (bh as i32 - ins.bottom - sh - ly.border).max(ins.top + ly.title_h + ly.border);
             }
             // Restore runtime windows through the same geometry path as startup windows.
-            let remembered = session_lookup(&session, &apps, clients[i].app);
+            let placement = clients[i].placement.take();
+            let remembered = if placement.is_some() {
+                None
+            } else {
+                session_lookup(&session, &apps, clients[i].app)
+            };
             if let Some(g) = remembered {
                 cx =
                     g.x.max(ins.left + ly.border)
@@ -295,7 +313,9 @@ impl Environment<'_> {
                 libdunit::println(&alloc::format!("[GUI-PRESENT] app={}", app.id));
             }
             z.push(wi);
-            if let Some(geometry) = remembered {
+            if let Some(placement) = placement {
+                self.restore_placement(server, clients, &mut wins[wi], placement, scripts_enabled);
+            } else if let Some(geometry) = remembered {
                 let minimum = window_minimum(&wins[wi], &skin, &policy, &apps);
                 restore_floating_geometry(
                     server,
