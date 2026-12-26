@@ -394,3 +394,63 @@ pub(super) fn present_clients(
     }
     both
 }
+
+/// Private, deterministic device mechanism checks. These are known-answer
+/// XRGB inputs, not desktop appearance. Called once at Scanout construction
+/// after display-master acquisition; ordinary builds never execute this.
+#[cfg(feature="private-g3-probe")]
+pub(super) fn probe_gpu_shader() {
+    {
+        let invalid=libdunit::display_gpu::canary(65,1,0x123456);
+        if invalid==libdunit::EINVAL {
+            libdunit::println("[G3-PROBE] invalid extent rejected");
+        }else{
+            libdunit::println(&alloc::format!("[G3-PROBE] invalid extent unexpected {}",invalid));
+        }
+        match libdunit::display_gpu::query() {
+            Ok(limits)=>{
+                let w=u32::from(limits.max_width).min(16);
+                let h=u32::from(limits.max_height).min(16);
+                for color in [0x00d35127,0x002759bd] {
+                    let status=libdunit::display_gpu::canary(w,h,color);
+                    if status==0 {
+                        libdunit::println(&alloc::format!("[G3-PROBE] GPU verified {}x{} xrgb={:06x}",w,h,color));
+                    }else{
+                        libdunit::println(&alloc::format!("[G3-PROBE] canary failed {}",status));
+                        break;
+                    }
+                }
+            },
+            Err(e)=>libdunit::println(&alloc::format!("[G3-PROBE] unavailable {}",e)),
+        }
+    }
+    {
+        match libdunit::display_gpu::glass_query() {
+            Ok(limits) if limits.max_width>=48 && limits.max_height>=48=>{
+                let mut tile=alloc::vec![0u32;48*48];
+                for (i,p) in tile.iter_mut().enumerate(){
+                    let x=i%48;let y=i/48;
+                    *p=0xff000000 | (((x*19+y*13)as u32&255)<<16) |
+                        (((x*7+y*11)as u32&255)<<8) | ((x^y)as u32&255);
+                }
+                let source=tile.clone();
+                let start=crate::frame_runtime::monotonic_ns().ok();
+                let code=libdunit::display_gpu::glass(48,48,9,2,8,0x33b8d5fa,&mut tile);
+                let end=crate::frame_runtime::monotonic_ns().ok();
+                let corners=[0,47,47*48,48*48-1];
+                if code==0 && corners.iter().all(|&i|tile[i]==source[i])
+                    && tile[23*48+24]!=source[23*48+24] {
+                    let hash=tile.iter().fold(0u64,|acc,&p|acc.rotate_left(7)^u64::from(p));
+                    libdunit::println(&alloc::format!("[G3-SHADER] verified pixels hash={:016x}",hash));
+                    if let (Some(a),Some(b))=(start,end) {
+                        libdunit::println(&alloc::format!("[G3-SHADER] 48x48 submit+readback ns={}",b.saturating_sub(a)));
+                    }
+                }else{
+                    libdunit::println(&alloc::format!("[G3-SHADER] readback check failed {}",code));
+                }
+            },
+            Ok(_)=>libdunit::println("[G3-SHADER] extent too small"),
+            Err(e)=>libdunit::println(&alloc::format!("[G3-SHADER] unavailable {}",e)),
+        }
+    }
+}
