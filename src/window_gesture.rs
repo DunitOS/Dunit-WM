@@ -45,6 +45,16 @@ impl Capture {
             Self::Move { window, .. } | Self::Resize { window, .. } => window,
         }
     }
+    /// Surface retirement ends its own capture even when the same client maps
+    /// a replacement during that IPC pump. Return the retired capture so WM
+    /// geometry policy can retain it; never hand it to the replacement.
+    pub fn cancel_for_surface(capture: &mut Option<Self>, retired: usize) -> Option<Self> {
+        if capture.is_some_and(|active| active.window() == retired) {
+            capture.take()
+        } else {
+            None
+        }
+    }
     pub fn remove_window(capture: &mut Option<Self>, removed: usize) {
         if let Some(current) = capture {
             let window = match current {
@@ -119,6 +129,23 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn surface_retirement_cancels_only_its_capture_without_inheritance() {
+        let origin = (100, 100, 300, 200);
+        let point = (399, 299);
+        let resize = Capture::Resize { window: 2, origin, pointer: point,
+            edges: resize_edges(origin, point, 8).unwrap() };
+        let mut active = Some(resize);
+        assert!(Capture::cancel_for_surface(&mut active, 1).is_none());
+        assert_eq!(active.unwrap().window(), 2);
+        assert!(matches!(Capture::cancel_for_surface(&mut active, 2), Some(Capture::Resize { .. })));
+        assert!(active.is_none());
+        assert!(Capture::cancel_for_surface(&mut active, 2).is_none());
+        let mut active = Some(Capture::Move { window: 3, offset: (4, 5), press: (10, 20) });
+        assert!(matches!(Capture::cancel_for_surface(&mut active, 3), Some(Capture::Move { .. })));
+        assert!(active.is_none());
+    }
+
     #[test]
     fn every_edge_and_corner_keeps_the_opposite_edges_anchored() {
         let origin = (100, 100, 300, 200);

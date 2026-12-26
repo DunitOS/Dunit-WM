@@ -531,7 +531,7 @@ fn run_desktop_session(
         performance.finish(performance::Stage::Pump, perf_pump);
         if window_lifecycle::reconcile_surfaces(clients, &mut wins, &mut drag,
             &mut pressed_win, &mut input_focus, &mut switcher, &mut keyboard_lifecycle,
-            &mut pointer_modes, &mut effects, animation_now) {
+            &mut pointer_modes, &mut effects, &mut session, &apps, animation_now) {
             last_lx = i32::MIN;
         }
         transfers.input(keyboard_lifecycle.current(), pressed_win

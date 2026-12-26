@@ -194,7 +194,7 @@ pub(super) fn request_window_geometry(
     }
 }
 
-// The session path is in MemFS. Reboot persistence remains a separate gate.
+// Session storage is owned by dwm_settings; mounted Data survives reboot.
 
 /// The registered app id for a window (its join key into the session store), or
 /// `None` when the window's app is unregistered / id-less (nothing to remember).

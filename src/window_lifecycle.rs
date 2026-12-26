@@ -96,6 +96,8 @@ pub(super) fn reconcile_surfaces(
     keyboard: &mut crate::input_lifecycle::Lifecycle,
     pointer_modes: &mut crate::pointer_runtime::Runtime,
     effects: &mut crate::window_effects::Effects,
+    session: &mut Session,
+    apps: &Applications,
     now: u64,
 ) -> bool {
     let mut reset_motion = false;
@@ -118,8 +120,17 @@ pub(super) fn reconcile_surfaces(
             // cannot be inherited by a new surface merely because PID is same.
             let owned_mode = pointer_modes.surface_lost(clients, pid);
             if let Some(wi) = window {
-                if drag.is_some_and(|capture| capture.window() == wi) {
-                    *drag = None;
+                if let Some(capture) = Capture::cancel_for_surface(drag, wi) {
+                    // A client may retire its surface while recovering from a
+                    // WM-owned resize. The Win retains that chosen geometry,
+                    // but the cancelled capture cannot later see button-up.
+                    // Save the retained rect without inheriting any input
+                    // ownership across the old/new surface boundary.
+                    if matches!(capture, Capture::Resize { .. }) {
+                        session_remember(session, apps, &wins[wi]);
+                        session.persist();
+                        libdunit::println("gui_server: WM resize capture retired with surface");
+                    }
                     reset_motion = true;
                 }
                 let had_pointer = *pressed_win == Some(wi) || *input_focus == Some(wi);
