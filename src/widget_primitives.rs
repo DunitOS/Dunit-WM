@@ -42,7 +42,7 @@ pub(super) fn label(back:&mut[u32],bw:usize,bh:usize,r:Rect,font:&Font,text:&str
     let baseline=r.y+((r.h+px as i32)/2).min(r.h)-1;
     draw_text_ttf_alpha_clipped(back,bw,bh,font,x,baseline,px,text,color,color>>24,tuple(r));
 }
-pub(super) fn calendar(back:&mut[u32],bw:usize,bh:usize,r:Rect,date:Option<Civil>,monday:bool,font:&Font,fg:u32,accent:u32){
+pub(super) fn calendar(back:&mut[u32],bw:usize,bh:usize,r:Rect,date:Option<Civil>,monday:bool,font:&Font,fg:u32,accent:u32,accent_text:u32){
     let Some(d)=date else{label(back,bw,bh,r,font,"Date unavailable",14,fg);return;};
     if r.w<42||r.h<42{return;}
     let header=(r.h/7).clamp(12,28);
@@ -64,7 +64,7 @@ pub(super) fn calendar(back:&mut[u32],bw:usize,bh:usize,r:Rect,date:Option<Civil
             fill_rrect(back,bw,bh,at.x+(at.w-diameter)/2,at.y+(at.h-diameter)/2,diameter,diameter,diameter/2,RR_ALL,accent);
         }
         let text=alloc::format!("{}",day);
-        label(back,bw,bh,at,font,&text,(at.h-3).clamp(6,15),if day==d.day{0xffffffff}else{fg});
+        label(back,bw,bh,at,font,&text,(at.h-3).clamp(6,15),if day==d.day{accent_text}else{fg});
     }
 }
 fn segment(back:&mut[u32],bw:usize,bh:usize,cx:i32,cy:i32,r0:i32,r1:i32,phase:u64,period:u64,col:u32){
@@ -97,14 +97,14 @@ pub(super) fn clock(back:&mut[u32],bw:usize,bh:usize,r:Rect,seconds:u64,numbered
     segment(back,bw,bh,cx,cy,-radius/7,radius*83/100,seconds,60,accent);
     fill_rrect(back,bw,bh,cx-2,cy-2,5,5,2,RR_ALL,fg);
 }
-pub(super) fn check(back:&mut[u32],bw:usize,bh:usize,r:Rect,font:&Font,text:&str,checked:bool,fg:u32,accent:u32){
+pub(super) fn check(back:&mut[u32],bw:usize,bh:usize,r:Rect,font:&Font,text:&str,checked:bool,fg:u32,accent:u32,accent_text:u32,empty_fill:u32){
     let size=r.h.min(20).min(r.w).saturating_sub(4).max(1);
     let x=r.x+2;let y=r.y+(r.h-size)/2;
     fill_rrect(back,bw,bh,x,y,size,size,size/2,RR_ALL,if checked{accent}else{faded(fg,140)});
     if checked && size>=8 {
-        crate::shell_runtime::line(back,bw,bh,x+size/4,y+size/2,x+size*2/5,y+size*3/4,0xffffffff);
-        crate::shell_runtime::line(back,bw,bh,x+size*2/5,y+size*3/4,x+size*4/5,y+size/4,0xffffffff);
-    }else if size>2 {fill_rrect(back,bw,bh,x+1,y+1,size-2,size-2,size/2,RR_ALL,0xe0303441);}
+        crate::shell_runtime::line(back,bw,bh,x+size/4,y+size/2,x+size*2/5,y+size*3/4,accent_text);
+        crate::shell_runtime::line(back,bw,bh,x+size*2/5,y+size*3/4,x+size*4/5,y+size/4,accent_text);
+    }else if size>2 {fill_rrect(back,bw,bh,x+1,y+1,size-2,size-2,size/2,RR_ALL,empty_fill);}
     let px=(r.h-4).clamp(6,16);
     let baseline=r.y+((r.h+px)/2).min(r.h)-1;
     let fg=if checked{faded(fg,140)}else{fg};

@@ -1101,7 +1101,7 @@ pub(super) fn paint(c: Context<'_>) {
                 let track=(r.2-2*pad).max(0);
                 let hh=(r.3/10).clamp(2,7);
                 let y=r.1+r.3-2*hh-3;
-                fill_rrect(&mut back,bw,bh,r.0+pad,y,track,hh,hh/2,RR_ALL,0x55ffffff);
+                fill_rrect(&mut back,bw,bh,r.0+pad,y,track,hh,hh/2,RR_ALL,skin.qs_track_color);
                 fill_rrect(&mut back,bw,bh,r.0+pad,y,(track as u64*u64::from(percent)/100) as i32,hh,hh/2,RR_ALL,
                     theme.launcher|0xff000000);
             } else {

@@ -483,7 +483,7 @@ fn paint_node(back:&mut[u32],bw:usize,bh:usize,w:&Widget,p:&Placed,n:&Node,paint
     let radius=style_number(style,"corner-radius",6,0,64);
     let fg=paint.lua_color.unwrap_or_else(||style_color(style,"color",n.color.unwrap_or(theme.panel_text)));
     let bg=style_color(style,"background",if n.kind==Kind::Button{
-        if hot{0xe0000000|(theme.menu_hover&0xffffff)}else{0x80000000|(theme.taskbtn&0xffffff)}
+        if hot{((skin.widget_button_hover_alpha as u32)<<24)|(theme.menu_hover&0x00ff_ffff)}else{((skin.widget_button_alpha as u32)<<24)|(theme.taskbtn&0x00ff_ffff)}
     }else{0});
     if bg>>24!=0{
         fill_rrect(back,bw,bh,r.x,r.y,r.w,r.h,radius,RR_ALL,bg);
@@ -513,7 +513,7 @@ fn paint_node(back:&mut[u32],bw:usize,bh:usize,w:&Widget,p:&Placed,n:&Node,paint
         }
         Kind::Calendar=>{
             if let Some(font)=font {primitives::calendar(back,bw,bh,r,local_time(w,n),n.monday_first,font,fg,
-                style_color(style,"fill-color",theme.launcher));}
+                style_color(style,"fill-color",theme.launcher),skin.widget_accent_text);}
         }
         Kind::Clock=>{
             if let Some(d)=local_time(w,n){
@@ -524,18 +524,18 @@ fn paint_node(back:&mut[u32],bw:usize,bh:usize,w:&Widget,p:&Placed,n:&Node,paint
         Kind::Check=>{
             let checked=number(w,n)==Some(1);
             let accent=style_color(style,"fill-color",theme.launcher);
-            if let Some(font)=font{primitives::check(back,bw,bh,r,font,&n.text,checked,fg,accent);}
+            if let Some(font)=font{primitives::check(back,bw,bh,r,font,&n.text,checked,fg,accent,skin.widget_accent_text,skin.widget_check_empty);}
         }
         Kind::Ring=>{
             primitives::ring(back,bw,bh,r,number(w,n),n.min,n.max,
-                style_color(style,"track-color",0x90000000|(theme.taskbtn&0xffffff)),
+                style_color(style,"track-color",((skin.widget_track_alpha as u32)<<24)|(theme.taskbtn&0x00ff_ffff)),
                 style_color(style,"fill-color",theme.launcher),fg,font);
         }
         Kind::Slider|Kind::Progress=>{
             let value=number(w,n);
             let h=r.h.min(8).max(1);
             let y=r.y+(r.h-h)/2;
-            let col=style_color(style,"track-color",0x90000000|(theme.taskbtn&0xffffff));
+            let col=style_color(style,"track-color",((skin.widget_track_alpha as u32)<<24)|(theme.taskbtn&0x00ff_ffff));
             let accent=style_color(style,"fill-color",theme.launcher);
             fill_rrect(back,bw,bh,r.x,y,r.w,h,h/2,RR_ALL,col);
             if let Some(v)=value{

@@ -564,7 +564,8 @@ impl Shell {
         self.popup_selection = None;
         if c.kind == Kind::Commands {
             self.popup = Some((index, geometry::commands_popup(anchor, bw as i32, bh as i32,
-                c.items.len(), self.layout.menu_w.max(176), self.layout.menu_item_h.max(24),
+                c.items.len(), self.layout.menu_w.max(self.visuals.command_menu_min_width),
+                self.layout.menu_item_h.max(self.visuals.command_menu_min_row_height),
                 self.visuals.group_padding)));
             libdunit::println(&alloc::format!("gui_server: command menu={} open items={}", c.id, c.items.len()));
             return;
@@ -939,7 +940,7 @@ impl Shell {
                         }
                     }
                     if let Some(font) = font {
-                        let fg = if selected { 0xffffffff } else { theme.panel_text };
+                        let fg = if selected { self.visuals.command_selected_text } else { theme.panel_text };
                         let px = ly.panel_font_px as f32;
                         let baseline = row.1 + (row.3 + ly.panel_font_px)/2 - 2;
                         draw_text_ttf_alpha_clipped(back, bw, bh, font, tx, baseline, px,
