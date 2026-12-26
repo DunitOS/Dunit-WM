@@ -236,6 +236,7 @@ fn wire_contains(a:[u32;4],b:[u32;4])->bool{
 }
 impl PresentBatch {
     pub fn len(&self)->usize{self.len}
+    pub fn rects(&self)->&[[u32;4]]{&self.rects[..self.len]}
     pub fn pixels(&self)->u64 {
         // Viewport extents are validated by add; use wide saturating sum
         // for even a synthetic host input at maximum u32 geometry.
@@ -271,7 +272,7 @@ impl PresentBatch {
     pub fn dispatch(&self,shared:bool,mut submit:impl FnMut(Submission<'_>)->bool)->bool{
         if self.len==0{return true;}
         if shared{
-            return submit(Submission::Shared{rects:&self.rects[..self.len],pixels:self.pixels()});
+            return submit(Submission::Shared{rects:self.rects(),pixels:self.pixels()});
         }
         for &rect in &self.rects[..self.len]{
             if !submit(Submission::Legacy(rect)){return false;}

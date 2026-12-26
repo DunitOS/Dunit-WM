@@ -319,7 +319,7 @@ impl Profiler {
             self.scanout = enabled.then(|| alloc::boxed::Box::new(crate::scanout_diagnostics::Trace::default()));
         }
     }
-    pub fn scanout_present(&mut self, damage: Option<[u32; 4]>, width: u32, height: u32,
+    pub fn scanout_present(&mut self, damage: &[[u32; 4]], width: u32, height: u32,
                            backing: crate::scanout_diagnostics::Backing) {
         if let Some(trace) = &mut self.scanout {
             trace.direct_present(damage, width, height, backing);

@@ -39,6 +39,7 @@ impl LegacyCopies {
 pub(super) enum Backing {
     Initial,
     Replaced,
+    Retained,
     Same,
 }
 
@@ -47,6 +48,7 @@ impl Backing {
         match self {
             Self::Initial => "initial",
             Self::Replaced => "replaced",
+            Self::Retained => "retained",
             Self::Same => "same",
         }
     }
@@ -54,7 +56,9 @@ impl Backing {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Transfer {
-    rect: [u32; 4],
+    // Existing submission cap; diagnostics mirror actual logical request.
+    rects: [[u32; 4]; 16],
+    count: usize,
     full: bool,
     backing: Backing,
 }
@@ -75,8 +79,14 @@ impl Display for Report {
             c.accepted, c.direct_presents, c.logical_pixels, c.timed_presents, c.present_ns,
             c.legacy.repacked, c.legacy.requested, c.legacy.accepted)?;
         if let Some(t) = self.transfer {
-            let [x, y, w, h] = t.rect;
-            write!(out, " rect={x},{y},{w},{h} full={} backing={}", u8::from(t.full), t.backing.label())?;
+            // Preserve the established single/full record exactly. Multi
+            // requests report all submitted extents, not a bounding guess.
+            out.write_str(if t.count == 1 { " rect=" } else { " rects=" })?;
+            for (i, &[x,y,w,h]) in t.rects[..t.count].iter().enumerate() {
+                if i != 0 { out.write_str(";")?; }
+                write!(out, "{x},{y},{w},{h}")?;
+            }
+            write!(out, " full={} backing={}", u8::from(t.full), t.backing.label())?;
         }
         Ok(())
     }
@@ -122,20 +132,26 @@ impl Trace {
         }
     }
 
-    pub fn direct_present(&mut self, damage: Option<[u32; 4]>, width: u32, height: u32, backing: Backing) {
-        // There is at most one direct present per compositor loop. A full
-        // request has no rectangles; normalize its logical area explicitly.
-        if self.transfer.is_some() {
-            // Never omit an unexpected second present and certify a partial
-            // update using the last rectangle only.
+    pub fn direct_present(&mut self, damage: &[[u32; 4]], width: u32, height: u32, backing: Backing) {
+        if self.transfer.is_some() || damage.len() > 16 || width == 0 || height == 0
+            || damage.iter().any(|&[x,y,w,h]| w == 0 || h == 0
+                || x.checked_add(w).is_none_or(|right| right > width)
+                || y.checked_add(h).is_none_or(|bottom| bottom > height))
+        {
+            // Never omit an unexpected second present or a rectangle.
             self.overflow();
             return;
         }
-        self.transfer = Some(Transfer {
-            rect: damage.unwrap_or([0, 0, width, height]),
-            full: damage.is_none(),
-            backing,
-        });
+        let full = damage.is_empty();
+        let mut rects = [[0;4];16];
+        let count = if full {
+            rects[0] = [0,0,width,height];
+            1
+        } else {
+            rects[..damage.len()].copy_from_slice(damage);
+            damage.len()
+        };
+        self.transfer = Some(Transfer { rects, count, full, backing });
     }
 
     // Mark compromised evidence even if it happens before the next report.
@@ -186,7 +202,8 @@ impl Trace {
         }
         if let Some(t) = transfer {
             self.counts.direct_presents = self.counts.direct_presents.saturating_add(1);
-            let area = u64::from(t.rect[2]) * u64::from(t.rect[3]);
+            let area = t.rects[..t.count].iter().fold(0u64, |sum, r|
+                sum.saturating_add(u64::from(r[2]) * u64::from(r[3])));
             self.counts.logical_pixels = self.counts.logical_pixels.saturating_add(area);
         }
         if direct != self.direct {

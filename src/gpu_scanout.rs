@@ -27,7 +27,7 @@ pub(super) struct Scanout {
     last_cursor: Option<(i32, i32, bool)>,
     direct_active: bool,
     direct_logged: bool,
-    direct_last: Option<(u32, u32, u64)>,
+    direct_history: damage::History,
 }
 
 impl Scanout {
@@ -78,7 +78,7 @@ impl Scanout {
             last_cursor: None,
             direct_active: false,
             direct_logged: false,
-            direct_last: None,
+            direct_history: damage::History::new(),
         }
     }
 
@@ -101,7 +101,7 @@ impl Scanout {
         self.hw_cursor_probed = true;
         self.last_cursor = None;
         self.direct_active = false;
-        self.direct_last = None;
+        self.direct_history.reset();
         damage.invalidate();
         true
     }
@@ -232,46 +232,39 @@ impl Scanout {
             return false;
         }
 
-        let key = (w.pid, handle, frame.commit);
-        if self.direct_active && self.direct_last == Some(key) && client.dirty.is_empty() {
-            return true;
-        }
-
-        // Preserve the established single-extent direct-scanout contract
-        // (including its backing-change full transfer and diagnostics).
-        // Composed desktop damage uses exact regions instead.
-        let dirty = client.dirty.rects().iter()
-            .map(|r| (r.x, r.y, r.w, r.h)).reduce(damage::union);
-        let rects = damage::transfer_rect(
-            self.direct_active, self.direct_last, key, dirty, bw as u32, bh as u32,
-        );
-        let slice = rects.as_ref().map_or(&[][..], core::slice::from_ref);
+        let owner = damage::Owner {
+            pid: w.pid, connection: client.conn, surface: client.surface,
+            width: frame.width, height: frame.height,
+        };
+        let backing = damage::Backing { handle, object: frame.buffer };
+        let Some(plan) = self.direct_history.plan(owner, backing, frame.commit, client.dirty.rects()) else {
+            return self.direct_active;
+        };
+        let slice = plan.batch.rects();
         let start = performance.stamp();
         let result = libdunit::display_present_shared(handle, bw as u32, bh as u32, slice, None);
         if performance.collecting() {
             let pixels = if slice.is_empty() {
                 bw as u64 * bh as u64
             } else {
-                slice.iter().map(|rect| u64::from(rect[2]) * u64::from(rect[3])).sum()
+                plan.batch.pixels()
             };
             performance.present(start, pixels, result == 0);
             if result == 0 {
                 use crate::scanout_diagnostics::Backing;
-                // Same criterion as the existing dirty-transfer policy; never
-                // expose a client PID, protocol token or compositor handle.
-                let backing = if damage::can_apply(self.direct_active, self.direct_last, key) {
-                    Backing::Same
-                } else if self.direct_active && self.direct_last.is_some() {
-                    Backing::Replaced
-                } else {
-                    Backing::Initial
+                let relation = if !self.direct_active { Backing::Initial } else {
+                    match plan.relation {
+                        damage::Relation::Same => Backing::Same,
+                        damage::Relation::Retained => Backing::Retained,
+                        damage::Relation::New => Backing::Replaced,
+                    }
                 };
-                performance.scanout_present(rects, bw as u32, bh as u32, backing);
+                performance.scanout_present(slice, bw as u32, bh as u32, relation);
             }
         }
         if result == 0 {
             self.direct_active = true;
-            self.direct_last = Some(key);
+            self.direct_history.presented(backing, frame.commit);
             if !self.direct_logged {
                 libdunit::println("[GUI] direct_scanout promoted");
                 self.direct_logged = true;
@@ -284,9 +277,9 @@ impl Scanout {
     }
 
     fn exit_direct(&mut self, damage_cache: &mut crate::damage_runtime::Cache) {
+        self.direct_history.reset();
         if self.direct_active {
             self.direct_active = false;
-            self.direct_last = None;
             damage_cache.invalidate();
         }
     }
