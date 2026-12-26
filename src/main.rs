@@ -44,6 +44,7 @@ fn report_genie(pid:u32,pixels:usize){libdunit::println(&alloc::format!("gui_ser
 mod window_painter;
 mod corner_clip;
 mod liquid_glass;
+mod glass_cache;
 mod desktop_painter;
 mod desktop_widgets_v2;
 mod desktop_actions;

@@ -2,6 +2,7 @@
 //! caller must route only unobscured pointer events. No worker runs in paint.
 use super::*;
 use alloc::{format, string::String, vec, vec::Vec};
+use core::cell::RefCell;
 use dunit_style::{cascade::NodeStyle, Cascade, Style};
 use settings::widget_tree::{Action, Align, ImageFit, Kind, Node, Placed, Rect, Source, WidgetSpec};
 #[path="widget_primitives.rs"] mod primitives;
@@ -62,6 +63,7 @@ struct Widget {
     stats: Sample,
     sampled_at: Option<u64>,
     lua_at: Vec<Option<u64>>,
+    backdrop: RefCell<crate::glass_cache::Cache>,
 }
 #[derive(Default)]
 pub struct DesktopWidgets {
@@ -225,7 +227,7 @@ impl DesktopWidgets {
             let count=nodes.len();
             libdunit::println(&format!("gui_server: native widget {} ready nodes={} source={}",id,count,if user{"user"}else{"system"}));
             out.widgets.push(Widget{spec,normal,nodes,rect:Rect{x:0,y:0,w:0,h:0},placed:Vec::new(),
-                stats:Sample::default(),sampled_at:None,lua_at:vec![None;count]});
+                stats:Sample::default(),sampled_at:None,lua_at:vec![None;count],backdrop:RefCell::default()});
         }
         out
     }
@@ -422,7 +424,8 @@ impl DesktopWidgets {
                 if a.len()<need{a.resize(need,0);}
                 if b.len()<need{b.resize(need,0);}
             }
-            glass_backdrop(back,bw,bh,r,radius,blur,fx.blur_iters,glass,a,b);
+            glass_backdrop_cached(back,bw,bh,r,radius,blur,fx.blur_iters,glass,a,b,
+                &mut w.backdrop.borrow_mut());
             let default_tint=if glass.physical(){crate::liquid_glass::adaptive_tint(back,bw,bh,bw,r,glass,theme.panel_text)}
                 else{(fx.menu_alpha as u32)<<24|(theme.menu&0xffffff)};
             let tint=glass.tint_argb(style_color(&w.normal,"background",default_tint));
@@ -569,7 +572,7 @@ mod tests{
         let mut rt=DesktopWidgets::default();
         rt.widgets.push(Widget{spec,normal:Style::default(),nodes,
             rect:Rect::default(),placed:Vec::new(),stats:Sample::default(),
-            sampled_at:None,lua_at:vec![None;count]});
+            sampled_at:None,lua_at:vec![None;count],backdrop:RefCell::default()});
         rt.reflow(800,600,&Insets{left:10,right:0,top:20,bottom:0});
         rt
     }

@@ -187,3 +187,77 @@ fn four_k_bands_use_original_halos_no_seams_or_silent_skip() {
         assert_ne!(dst[center*w+5],at(5,center));
     }
 }
+
+#[path="glass_cache.rs"]
+mod glass_cache;
+use dunit_style::shell::{GlassMaterial,GlassPreset};
+use glass_cache::{Backend,Begin,Cache,Key};
+fn memo_key()->Key{
+    Key{backend:Backend::Cpu,screen:(190,150),rect:(30,20,112,96),radius:18,
+        glass:GlassMaterial{refraction:8,edge_width:14,highlight:165,preset:GlassPreset::Regular},
+        blur:2,passes:1}
+}
+fn actual_optics(buf:&mut[u32],key:Key,a:&mut Vec<u32>,b:&mut Vec<u32>){
+    assert!(refract(buf,key.screen.0,key.screen.1,key.rect,key.radius,
+        Material::from_style(key.glass),key.blur,key.passes,a,b));
+}
+#[test]
+fn actual_cpu_cached_backdrop_matches_reference_including_halo_and_live_glint(){
+    let key=memo_key();let (bw,bh)=key.screen;
+    let input=backdrop(bw,bh);let mut a=vec![];let mut b=vec![];
+    let mut expected=input.clone();actual_optics(&mut expected,key,&mut a,&mut b);
+    let mut cache=Cache::default();let mut first=input.clone();
+    assert_eq!(cache.begin(&mut first,key),Begin::Capture);
+    actual_optics(&mut first,key,&mut a,&mut b);cache.finish(&first,key);
+    assert_eq!(expected,first);
+    for pointer in [None,Some((37,21)),Some((140,100)),Some((180,140))]{
+        let mut hit=input.clone();assert_eq!(cache.begin(&mut hit,key),Begin::Hit);
+        let mut comparison=expected.clone();
+        let m=Material::from_style(key.glass);
+        dunit_render::liquid_glass::glint_interactive(&mut hit,bw,bh,key.rect,key.radius,m,pointer);
+        dunit_render::liquid_glass::glint_interactive(&mut comparison,bw,bh,key.rect,key.radius,m,pointer);
+        assert_eq!(hit,comparison,"pointer highlight is painted live above cached optics");
+    }
+    // A changed input pixel outside the rectangle but inside the true optical
+    // support must invalidate and produce exactly the ordinary render.
+    let mut changed=input.clone();changed[60*bw+29]^=0x00ffffff;
+    let mut expected=changed.clone();actual_optics(&mut expected,key,&mut a,&mut b);
+    assert_eq!(cache.begin(&mut changed,key),Begin::Capture);
+    actual_optics(&mut changed,key,&mut a,&mut b);cache.finish(&changed,key);
+    assert_eq!(changed,expected);
+    // Geometry intersecting the screen boundary must use the existing
+    // renderer's clipping, never substitute a cached rectangular result.
+    let mut clipped=key;clipped.rect=(-1,20,112,96);
+    let mut actual=input.clone();let mut expected=input.clone();
+    assert_eq!(cache.begin(&mut actual,clipped),Begin::Bypass);
+    actual_optics(&mut actual,clipped,&mut a,&mut b);
+    actual_optics(&mut expected,clipped,&mut a,&mut b);
+    assert_eq!(actual,expected);
+}
+#[test]
+#[ignore="host microbenchmark; no timing threshold in CI"]
+fn measure_repeated_small_card_cpu_path(){
+    use std::{hint::black_box,time::Instant};
+    let k=memo_key();let input=backdrop(k.screen.0,k.screen.1);
+    let mut dest=input.clone();let mut a=vec![];let mut b=vec![];
+    let mut reference=input.clone();actual_optics(&mut reference,k,&mut a,&mut b);
+    let mut cache=Cache::default();
+    let mut base_ns=vec![];let mut memo_ns=vec![];
+    for _ in 0..800 {
+        dest.copy_from_slice(&input);
+        let t=Instant::now();actual_optics(&mut dest,k,&mut a,&mut b);
+        base_ns.push(t.elapsed().as_nanos());
+        assert_eq!(dest,reference);black_box(&dest);
+        dest.copy_from_slice(&input);
+        let t=Instant::now();
+        match cache.begin(&mut dest,k){
+            Begin::Hit=>{},
+            Begin::Capture=>{actual_optics(&mut dest,k,&mut a,&mut b);cache.finish(&dest,k);}
+            Begin::Bypass=>panic!("small card must qualify"),
+        }
+        memo_ns.push(t.elapsed().as_nanos());
+        assert_eq!(dest,reference);black_box(&dest);
+    }
+    base_ns.sort_unstable();memo_ns.sort_unstable();
+    println!("[GLASS-CACHE-HOST] 800 repeats baseline median={}ns p95={}ns cache median={}ns p95={}ns; exact pixels",base_ns[400],base_ns[760],memo_ns[400],memo_ns[760]);
+}

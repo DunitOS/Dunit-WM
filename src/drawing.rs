@@ -646,8 +646,10 @@ pub(super) fn draw_text_ttf_alpha_clipped(
 fn try_gpu_card(
     buf:&mut[u32],bw:usize,bh:usize,r:(i32,i32,i32,i32),radius:i32,
     blur:i32,iters:i32,glass:dunit_style::shell::GlassMaterial,a:&mut Vec<u32>,
+    mut cache:Option<&mut crate::glass_cache::Cache>,
 )->bool{
-    use core::sync::atomic::{AtomicU8,Ordering};
+    use core::sync::atomic::{AtomicBool,AtomicU8,Ordering};
+    static CACHE_HIT_LOGGED:AtomicBool=AtomicBool::new(false);
     static STATE:AtomicU8=AtomicU8::new(0);
     // Only opt into supported material values, not silent clamps.
     let(x,y,w,h)=r;
@@ -663,9 +665,21 @@ fn try_gpu_card(
         Err(_)=>{STATE.store(2,Ordering::Release);return false;}
     };
     if w as u16>limits.max_width||h as u16>limits.max_height{return false;}
+    // The device query always precedes reuse: a failed/recovered device can
+    // never return a stale GPU approximation instead of native CPU optics.
+    let key=crate::glass_cache::Key{backend:crate::glass_cache::Backend::Gpu,
+        screen:(bw,bh),rect:r,radius,glass,blur,passes:iters};
+    if let Some(c)=cache.as_deref_mut(){
+        if c.begin(buf,key)==crate::glass_cache::Begin::Hit{
+            if !CACHE_HIT_LOGGED.swap(true,Ordering::AcqRel) {
+                libdunit::println("[G3-SHADER] exact backdrop reused");
+            }
+            return true;
+        }
+    }
     let n=w as usize*h as usize;
     if a.len()<n {
-        if a.try_reserve(n-a.len()).is_err(){return false;}
+        if a.try_reserve(n-a.len()).is_err(){if let Some(c)=cache.as_deref_mut(){c.abort();}return false;}
         a.resize(n,0);
     }
     for dy in 0..h as usize {
@@ -679,11 +693,12 @@ fn try_gpu_card(
     let status=libdunit::display_gpu::glass(w as u32,h as u32,radius as u32,
         blur as u32,glass.refraction as u32,0,&mut a[..n]);
     let end=crate::frame_runtime::monotonic_ns().ok();
-    if status!=0 {STATE.store(2,Ordering::Release);return false;}
+    if status!=0 {if let Some(c)=cache.as_deref_mut(){c.abort();}STATE.store(2,Ordering::Release);return false;}
     for dy in 0..h as usize {
         let start=(y as usize+dy)*bw+x as usize;
         buf[start..start+w as usize].copy_from_slice(&a[dy*w as usize..(dy+1)*w as usize]);
     }
+    if let Some(c)=cache{c.finish(buf,key);}
     if STATE.swap(1,Ordering::AcqRel)==0 {
         libdunit::println("[G3-SHADER] composed complete small card; experimental");
         if let (Some(a),Some(b))=(start,end) {
@@ -696,10 +711,38 @@ fn try_gpu_card(
 /// Optical alterations are independent of the existing Blur toggle.
 pub(super) fn glass_backdrop(buf:&mut[u32],bw:usize,bh:usize,r:(i32,i32,i32,i32),
     radius:i32,blur:i32,iters:i32,glass:dunit_style::shell::GlassMaterial,a:&mut Vec<u32>,b:&mut Vec<u32>) {
+    glass_backdrop_inner(buf,bw,bh,r,radius,blur,iters,glass,a,b,None);
+}
+/// Only a persistent desktop widget owns a bounded optical cache. Shell
+/// overlays and window painting keep their existing uncached behavior.
+pub(super) fn glass_backdrop_cached(buf:&mut[u32],bw:usize,bh:usize,r:(i32,i32,i32,i32),
+    radius:i32,blur:i32,iters:i32,glass:dunit_style::shell::GlassMaterial,a:&mut Vec<u32>,b:&mut Vec<u32>,
+    cache:&mut crate::glass_cache::Cache) {
+    glass_backdrop_inner(buf,bw,bh,r,radius,blur,iters,glass,a,b,Some(cache));
+}
+fn glass_backdrop_inner(buf:&mut[u32],bw:usize,bh:usize,r:(i32,i32,i32,i32),
+    radius:i32,blur:i32,iters:i32,glass:dunit_style::shell::GlassMaterial,a:&mut Vec<u32>,b:&mut Vec<u32>,
+    mut cache:Option<&mut crate::glass_cache::Cache>) {
     #[cfg(feature="private-g3-glass")]
-    if try_gpu_card(buf,bw,bh,r,radius,blur,iters,glass,a){return;}
+    if try_gpu_card(buf,bw,bh,r,radius,blur,iters,glass,a,cache.as_deref_mut()){return;}
     let m=crate::liquid_glass::Material::from_style(glass);
-    if !crate::liquid_glass::refract(buf,bw,bh,r,radius,m,blur,iters,a,b){
+    let key=crate::glass_cache::Key{backend:crate::glass_cache::Backend::Cpu,
+        screen:(bw,bh),rect:r,radius,glass,blur,passes:iters};
+    let mut capture=false;
+    if glass.physical() && (m.strength>0 || (blur>0 && iters>0)){
+        if let Some(c)=cache.as_deref_mut(){
+            match c.begin(buf,key){
+                crate::glass_cache::Begin::Hit=>return,
+                crate::glass_cache::Begin::Capture=>capture=true,
+                crate::glass_cache::Begin::Bypass=>{},
+            }
+        }
+    }
+    if crate::liquid_glass::refract(buf,bw,bh,r,radius,m,blur,iters,a,b){
+        if capture {if let Some(c)=cache{c.finish(buf,key);}}
+    }else{
+        // A temporary allocation failure must not memoize degraded optics.
+        if let Some(c)=cache{c.abort();}
         blur_rounded_region(buf,bw,bh,r.0,r.1,r.2,r.3,blur,iters,radius,a,b);
     }
 }

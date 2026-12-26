@@ -55,7 +55,7 @@ mod desktop_resources{
 }
 fn blend_pixel(_: &mut[u32],_:usize,_:usize,_:i32,_:i32,_:u32){}
 fn fill_rrect(_: &mut[u32],_:usize,_:usize,_:i32,_:i32,_:i32,_:i32,_:i32,_:u8,_:u32){}
-fn glass_backdrop(_: &mut[u32],_:usize,_:usize,_:(i32,i32,i32,i32),_:i32,_:i32,_:i32,_:dunit_style::shell::GlassMaterial,_:&mut Vec<u32>,_:&mut Vec<u32>){}
+fn glass_backdrop_cached(_: &mut[u32],_:usize,_:usize,_:(i32,i32,i32,i32),_:i32,_:i32,_:i32,_:dunit_style::shell::GlassMaterial,_:&mut Vec<u32>,_:&mut Vec<u32>,_:&mut glass_cache::Cache){}
 fn glass_specular(_: &mut[u32],_:usize,_:usize,_:(i32,i32,i32,i32),_:i32,_:dunit_style::shell::GlassMaterial){}
 fn glass_edge(_: &mut[u32],_:usize,_:usize,_:(i32,i32,i32,i32),_:i32,_:i32){}
 fn draw_shape_shadow(_: &dunit_style::shell::Visuals,_:&mut[u32],_:usize,_:usize,_:i32,_:i32,_:i32,_:i32,_:i32,_:i32,_:i32,_:bool){}
@@ -73,5 +73,6 @@ mod liquid_glass{
     pub fn adaptive_tint(_: &[u32],_:usize,_:usize,_:usize,_:(i32,i32,i32,i32),_:dunit_style::shell::GlassMaterial,_:u32)->u32{0}
     pub fn glint_interactive(_: &mut[u32],_:usize,_:usize,_:(i32,i32,i32,i32),_:i32,_:Material,_:Option<(i32,i32)>){}
 }
+mod glass_cache;
 mod desktop_widgets_v2;
 fn main(){}
