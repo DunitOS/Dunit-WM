@@ -485,7 +485,7 @@ pub(super) struct ClientState {
     pub(super) buf_size: usize,
     pub(super) buffers: crate::client_buffers::Buffers,
     pub(super) buf_seq: u64,
-    pub(super) dirty: Option<gui_protocol_v1::Rect>,
+    pub(super) dirty: crate::damage_plan::DirtyRegions,
     pub(super) surf_w: u32,
     pub(super) surf_h: u32,
     pub(super) presented: bool,
@@ -532,7 +532,7 @@ impl ClientState {
             buf_size: 0,
             buffers: crate::client_buffers::Buffers::new(),
             buf_seq: 0,
-            dirty: None,
+            dirty: crate::damage_plan::DirtyRegions::new(),
             surf_w: 0,
             surf_h: 0,
             presented: false,
@@ -555,7 +555,7 @@ impl ClientState {
         self.surface_lost = true;
         self.ready = false;
         self.presented = false;
-        self.dirty = None;
+        self.dirty.clear();
         self.pending_inputs.clear();
     }
 }
@@ -655,19 +655,10 @@ pub(super) fn refresh_client(server:&Server,c:&mut ClientState) {
     if let Some(frame)=c.buffers.frame {
         if old!=Some(frame.commit) || frame.damage.continuous {
             c.buf_seq = c.buf_seq.wrapping_add(1);
-            let full=[gui_protocol_v1::Rect{x:0,y:0,w:frame.width,h:frame.height}];
-            let rects=if frame.damage.rects().is_empty(){&full[..]}else{frame.damage.rects()};
-            for r in rects {
-                c.dirty=Some(match c.dirty {
-                    None=>*r,
-                    Some(a)=> {
-                        let (x,y,w,h)=crate::gpu_scanout_damage::union(
-                            (a.x,a.y,a.w,a.h), (r.x,r.y,r.w,r.h),
-                        );
-                        gui_protocol_v1::Rect{x,y,w,h}
-                    }
-                });
-            }
+            c.dirty.record(frame.width, frame.height,
+                frame.damage.rects().iter().map(|r| crate::damage_plan::Rect {
+                    x: r.x, y: r.y, w: r.w, h: r.h,
+                }));
         }
         c.surf_w=frame.width;c.surf_h=frame.height;c.format=frame.format;
         c.ready=true;

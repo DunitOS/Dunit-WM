@@ -274,15 +274,10 @@ impl Cache {
                 if client.buffers.frame.is_some_and(|f| f.damage.continuous) {
                     stable = false;
                 }
-                if let Some(r) = client.dirty {
+                for &rect in client.dirty.rects() {
                     planning.updates.push(Update {
                         surface: planning.surfaces.len(),
-                        rect: Rect {
-                            x: r.x,
-                            y: r.y,
-                            w: r.w,
-                            h: r.h,
-                        },
+                        rect,
                     });
                 }
             }

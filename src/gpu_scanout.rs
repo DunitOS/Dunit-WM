@@ -233,11 +233,15 @@ impl Scanout {
         }
 
         let key = (w.pid, handle, frame.commit);
-        if self.direct_active && self.direct_last == Some(key) && client.dirty.is_none() {
+        if self.direct_active && self.direct_last == Some(key) && client.dirty.is_empty() {
             return true;
         }
 
-        let dirty = client.dirty.map(|r| (r.x, r.y, r.w, r.h));
+        // Preserve the established single-extent direct-scanout contract
+        // (including its backing-change full transfer and diagnostics).
+        // Composed desktop damage uses exact regions instead.
+        let dirty = client.dirty.rects().iter()
+            .map(|r| (r.x, r.y, r.w, r.h)).reduce(damage::union);
         let rects = damage::transfer_rect(
             self.direct_active, self.direct_last, key, dirty, bw as u32, bh as u32,
         );

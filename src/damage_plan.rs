@@ -157,6 +157,67 @@ fn plan_copies(
 /// Existing DisplayPresentShared ABI permits at most 16 rectangles. An empty
 /// list means a FULL transfer there, so an empty retained plan never calls it.
 const MAX_PRESENT_REGIONS: usize = 16;
+/// Region accumulation for the CPU texture's accepted but not-yet-composed
+/// commits. Keep disjoint areas disjoint: their bounding rectangle can cover
+/// millions of unaffected pixels or intersect an unrelated overlay. The
+/// existing publication budget bounds storage; overflow or a changed extent
+/// conservatively means the complete *current* image, never lost damage.
+pub(crate) struct DirtyRegions {
+    rects: [Rect; MAX_PRESENT_REGIONS],
+    len: usize,
+    extent: Option<(u32, u32)>,
+}
+impl DirtyRegions {
+    const EMPTY_RECT: Rect = Rect { x: 0, y: 0, w: 0, h: 0 };
+    pub const fn new() -> Self {
+        Self { rects: [Self::EMPTY_RECT; MAX_PRESENT_REGIONS], len: 0, extent: None }
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.extent = None;
+    }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn rects(&self) -> &[Rect] { &self.rects[..self.len] }
+    fn full(&mut self, width: u32, height: u32) {
+        self.extent = Some((width, height));
+        self.rects[0] = Rect { x: 0, y: 0, w: width, h: height };
+        self.len = 1;
+    }
+    /// Empty protocol damage means full. Rectangles refer to a complete
+    /// authoritative texture and may accumulate across multiple commits.
+    pub fn record(&mut self, width: u32, height: u32, rects: impl IntoIterator<Item = Rect>) {
+        let extent = (width, height);
+        let full = Rect { x: 0, y: 0, w: width, h: height };
+        let mut rects = rects.into_iter().peekable();
+        if self.extent.is_some_and(|old| old != extent) || rects.peek().is_none() {
+            self.full(width, height);
+            return;
+        }
+        self.extent = Some(extent);
+        for rect in rects {
+            if !full.contains(rect) {
+                self.full(width, height);
+                return;
+            }
+            if self.rects().iter().any(|&old| old.contains(rect)) { continue; }
+            let mut n = 0;
+            for i in 0..self.len {
+                let old = self.rects[i];
+                if !rect.contains(old) {
+                    self.rects[n] = old;
+                    n += 1;
+                }
+            }
+            if n == MAX_PRESENT_REGIONS {
+                self.full(width, height);
+                return;
+            }
+            self.rects[n] = rect;
+            self.len = n + 1;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PresentBatch {
     rects: [[u32; 4]; MAX_PRESENT_REGIONS],
@@ -276,6 +337,102 @@ mod tests {
             height: 20,
             opaque: true,
         }
+    }
+    #[test]
+    fn disjoint_damage_across_commits_is_exact_and_warm_bounded() {
+        let mut dirty = DirtyRegions::new();
+        assert!(dirty.is_empty());
+        let a = Rect { x: 64, y: 64, w: 64, h: 64 };
+        let b = Rect { x: 2400, y: 1340, w: 64, h: 64 };
+        dirty.record(2600, 1500, [a]);
+        dirty.record(2600, 1500, [b, a]); // duplicate previous commit
+        assert_eq!(dirty.rects(), &[a, b]);
+        dirty.record(2600, 1500, [Rect { x: 65, y: 65, w: 1, h: 1 }]);
+        assert_eq!(dirty.rects(), &[a, b]);
+        let cover = Rect { x: 63, y: 63, w: 65, h: 65 };
+        dirty.record(2600, 1500, [cover]);
+        assert_eq!(dirty.rects(), &[b, cover]);
+        dirty.clear();
+        assert!(dirty.is_empty());
+        dirty.record(2600, 1500, [a,b]);
+        assert_eq!(dirty.rects(), &[a,b]);
+    }
+    #[test]
+    fn overflow_and_geometry_turns_never_drop_accepted_damage() {
+        let mut dirty = DirtyRegions::new();
+        for x in 0..MAX_PRESENT_REGIONS as i32 {
+            dirty.record(40,20,[Rect{x,y:0,w:1,h:1}]);
+        }
+        assert_eq!(dirty.rects().len(),MAX_PRESENT_REGIONS);
+        dirty.record(40,20,[Rect{x:32,y:0,w:1,h:1}]);
+        assert_eq!(dirty.rects(),&[Rect{x:0,y:0,w:40,h:20}]);
+        dirty.record(40,20,[Rect{x:1,y:0,w:1,h:1}]);
+        assert_eq!(dirty.rects(),&[Rect{x:0,y:0,w:40,h:20}]);
+        dirty.record(9,8,[Rect{x:1,y:1,w:1,h:1}]);
+        assert_eq!(dirty.rects(),&[Rect{x:0,y:0,w:9,h:8}]);
+        dirty.clear();
+        dirty.record(9,8,[]);
+        assert_eq!(dirty.rects(),&[Rect{x:0,y:0,w:9,h:8}]);
+        dirty.clear();
+        dirty.record(9,8,[Rect{x:-1,y:0,w:1,h:1}]);
+        assert_eq!(dirty.rects(),&[Rect{x:0,y:0,w:9,h:8}]);
+    }
+    #[test]
+    fn large_4k_disjoint_updates_do_not_cross_untouched_blockers_or_widen_damage() {
+        let (bw,bh)=(3840usize,2160usize);
+        let lower=Surface {
+            content:Rect{x:100,y:140,w:2600,h:1500},
+            cover:Rect{x:88,y:100,w:2624,h:1552},
+            width:2600,height:1500,opaque:true,
+        };
+        let middle=Surface {
+            content:Rect{x:1200,y:700,w:400,h:320},
+            cover:Rect{x:1188,y:660,w:424,h:372},
+            width:400,height:320,opaque:false,
+        };
+        let a=Rect{x:64,y:64,w:64,h:64};
+        let b=Rect{x:2400,y:1340,w:64,h:64};
+        let mut dirty=DirtyRegions::new();
+        dirty.record(lower.width,lower.height,[a,b]);
+        let edits:Vec<_>=dirty.rects().iter().map(|&rect|Update{surface:0,rect}).collect();
+        let mut painter=Planner::default();
+        let widened=Update{surface:0,rect:Rect{x:64,y:64,w:2400,h:1340}};
+        assert!(painter.plan(&[lower,middle],&[widened],&[],bw as u32,bh as u32).is_none());
+        let p=painter.plan(&[lower,middle],&edits,&[],bw as u32,bh as u32).unwrap();
+        assert_eq!(p.pixels,8192);
+        let mut batch=PresentBatch::default();
+        let mut image=alloc::vec![0xff304258;lower.width as usize*lower.height as usize];
+        let mut retained=alloc::vec![0xff09101a;bw*bh];
+        // Compose a trustworthy independent reference scene: lower opaque,
+        // static overlay with an unrelated translucent region in the gap.
+        let paint=|back:&mut[u32],source:&[u32]|{
+            back.fill(0xff09101a);
+            for y in 0..lower.height as usize {
+                let dst=(lower.content.y as usize+y)*bw+lower.content.x as usize;
+                back[dst..dst+lower.width as usize].copy_from_slice(&source[y*lower.width as usize..(y+1)*lower.width as usize]);
+            }
+            for y in middle.cover.y as usize..(middle.cover.y as usize+middle.cover.h as usize) {
+                for x in middle.cover.x as usize..(middle.cover.x as usize+middle.cover.w as usize) {
+                    let p=&mut back[y*bw+x];
+                    *p=0xff000000|((*p&0x00fefefe)>>1)|0x00101010;
+                }
+            }
+        };
+        paint(&mut retained,&image);
+        for (r,color) in [(a,0xffe3a72d),(b,0xffde497a)] {
+            for y in r.y as usize..(r.y as usize+r.h as usize) {
+                let at=y*lower.width as usize+r.x as usize;
+                image[at..at+r.w as usize].fill(color);
+            }
+        }
+        for &copy in p.copies {
+            assert!(apply(copy,&image,lower.width as usize,lower.height as usize,&mut retained,bw,bh));
+            assert!(batch.add(copy.destination,bw,bh));
+        }
+        assert_eq!((batch.len(),batch.pixels()),(2,8192));
+        let mut full=alloc::vec![0;bw*bh];
+        paint(&mut full,&image);
+        assert_eq!(retained,full,"retained renderer must match independent full 4K scene");
     }
     #[test]
     fn row_updates_only_declared_pixels_and_matches_full_redraw() {

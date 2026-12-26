@@ -60,7 +60,7 @@ pub(super) fn wait_for_frame(
         }
         if let Some(earliest) = wait.commit_wake_after {
             if clients.iter().any(|c| {
-                c.win_created && c.presented && c.dirty.is_some() && visible(c.pid)
+                c.win_created && c.presented && !c.dirty.is_empty() && visible(c.pid)
             }) {
                 if earliest.due(now) {
                     performance.commit_wake();

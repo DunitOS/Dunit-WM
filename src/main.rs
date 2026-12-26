@@ -1797,7 +1797,7 @@ fn run_desktop_session(
         performance.finish_compose(perf_compose);
         performance.scanout_frame(overlay_open, cursor_updated, direct,
             !matches!(composition, damage_runtime::Composition::Idle));
-        for c in clients.iter_mut(){c.dirty=None;c.buffers.copied=0;}
+        for c in clients.iter_mut(){c.dirty.clear();c.buffers.copied=0;}
         let perf_done = performance.stamp();
         complete_desktop_frames(server,clients);
         if transfers.tracing(){for client in clients.iter_mut().filter(|client|client.ready&&client.presented){
