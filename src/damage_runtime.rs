@@ -35,6 +35,7 @@ struct Key {
     layout: Layout,
     effects: Effects,
     widgets: (bool, u64, u32, u64),
+    widget_revision:u64,
     notif_sig: u64,
 }
 #[derive(Default)]
@@ -82,6 +83,8 @@ pub struct Context<'a> {
     pub blocked: bool,
     pub trace: bool,
     pub widgets: (bool, u64, u32, u64),
+    pub widget_revision:u64,
+    pub widget_refraction:bool,
     pub notif_sig: u64,
     pub notif_blockers: &'a [Rect],
     pub shared_back_handle: Option<u32>,
@@ -233,6 +236,7 @@ impl Cache {
             layout: *c.layout,
             effects: *c.effects,
             widgets: c.widgets,
+            widget_revision:c.widget_revision,
             notif_sig: c.notif_sig,
         };
         for &wi in c.z {
@@ -265,7 +269,7 @@ impl Cache {
                 },
                 width: w.surface_w.max(0) as u32,
                 height: w.surface_h.max(0) as u32,
-                opaque: w.format == FORMAT_XRGB8888 && v.alpha == 255 && !w.buf_ptr.is_null(),
+                opaque: !(v.effects.round_window_content && v.effects.corner_radius > 0) && w.format == FORMAT_XRGB8888 && v.alpha == 255 && !w.buf_ptr.is_null(),
             };
             if let Some(client) = clients.iter().find(|client| client.pid == w.pid) {
                 if client.buffers.frame.is_some_and(|f| f.damage.continuous) {
@@ -363,6 +367,12 @@ impl Cache {
             return Composition::Partial;
         }
 
+        // Dirty client pixels can bend into neighbouring glass panes.
+        // Idle/cursor-only reuse above remains safe.
+        if c.shell.refractive() || c.widget_refraction {
+            self.cursor_ready = false;
+            return Composition::Full;
+        }
         let mut blockers = c.shell.damage_blockers(c.now, c.effects);
         blockers.extend_from_slice(c.notif_blockers);
         let Some(p) = planning.planner.plan(

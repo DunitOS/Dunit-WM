@@ -10,7 +10,7 @@ use dunit_ui::{
 use settings::shell::{Align, AppsSource, ComponentKind as Kind, Direction, ShellConfig};
 
 #[path = "shell_geometry.rs"]
-mod geometry;
+pub(super) mod geometry;
 use geometry::{group_cell, item_rect, Rect};
 #[path = "shell_text.rs"]
 mod text_cache;
@@ -61,6 +61,7 @@ pub struct Shell {
     panels: Vec<Panel>,
     pub insets: Insets,
     popup: Option<(usize, Rect)>,
+    popup_selection: Option<usize>,
     stats: libdunit::SystemStats,
     sampled_at: u64,
     app_indices: Vec<Vec<usize>>,
@@ -247,6 +248,13 @@ impl Shell {
     }
     /// Cached shell pixels are valid only before the next sampled value or
     /// transition can change. Dynamic analog clocks conservatively redraw.
+    /// Refractive pixels depend on nearby composited underlay.
+    pub fn refractive(&self)->bool {
+        self.visuals.glass_material().refraction>0 || self.panels.iter().any(|p|
+            self.visuals.glass(&p.style).refraction>0 || p.cells.iter().any(|c|
+                [&c.normal,&c.hover,&c.focused].iter().any(|style|
+                    dunit_style::shell::GlassMaterial::from_style(style).refraction>0)))
+    }
     pub fn reusable(&self,now:u64)->bool {
         self.popup.is_none()&&!self.motion.animating(now)&&self.sampled_at!=u64::MAX
             &&(!self.config.components.iter().any(|c|matches!(c.kind,Kind::Tray|Kind::SystemMonitor|Kind::Clock))
@@ -441,10 +449,53 @@ impl Shell {
         }
         None
     }
+    /// Modal command menus share the compositor's input routing, not client keys.
+    pub fn commands_open(&self) -> bool {
+        self.popup.is_some_and(|(index, _)| self.config.components[index].kind == Kind::Commands)
+    }
+    pub fn commands_key(&mut self, key: u8) -> Option<String> {
+        let (index, _) = self.popup?;
+        let c = &self.config.components[index];
+        if c.kind != Kind::Commands { return None; }
+        self.revision = self.revision.wrapping_add(1);
+        match key {
+            SC_ESC => { self.popup = None; self.popup_selection = None; }
+            SC_UP => self.popup_selection = Some(self.popup_selection.map_or(c.items.len()-1, |i| i.saturating_sub(1))),
+            SC_DOWN => self.popup_selection = Some(self.popup_selection.map_or(0, |i| (i+1).min(c.items.len()-1))),
+            SC_ENTER => {
+                let cmd = c.items.get(self.popup_selection.unwrap_or(0)).map(|item| item.action.clone());
+                self.popup = None; self.popup_selection = None;
+                return cmd;
+            }
+            _ => {}
+        }
+        None
+    }
     pub fn click(&mut self, x: i32, y: i32, apps: &Applications) -> Option<Action> {
         if let Some((component, r)) = self.popup.take() {
             let c = &self.config.components[component];
             let ids = &self.app_indices[component];
+            self.revision = self.revision.wrapping_add(1);
+            self.popup_selection = None;
+            if c.kind == Kind::Commands {
+                for (i, item) in c.items.iter().enumerate() {
+                    if in_rect(geometry::command_row(r, i, c.items.len(), self.visuals.group_padding), x, y) {
+                        return Some(Action::Command(item.action.clone()));
+                    }
+                }
+                // Outside the menu: allow switching directly to a different
+                // command bar item, but never click through to a client.
+                if in_rect(r, x, y) { return None; }
+                for p in &self.panels {
+                    for cell in &p.cells {
+                        if cell.component != component && self.config.components[cell.component].kind == Kind::Commands
+                            && self.visible(p, x, y) && in_rect(cell.rect, x, y) {
+                            return Some(Action::Group(cell.component, cell.rect));
+                        }
+                    }
+                }
+                return None;
+            }
             for (i, &app) in ids.iter().enumerate().rev() {
                 if in_rect(group_cell(r, i, ids.len(), &c.presentation, &self.visuals), x, y) {
                     return Some(Action::App(app));
@@ -498,7 +549,7 @@ impl Shell {
                                 )
                             })
                             .map(|(_, &id)| Action::App(id)),
-                        Kind::AppGroup => Some(Action::Group(cell.component, cell.rect)),
+                        Kind::AppGroup | Kind::Commands => Some(Action::Group(cell.component, cell.rect)),
                         _ => None,
                     };
                     if action.is_some(){return action;}
@@ -509,6 +560,15 @@ impl Shell {
     }
     pub fn open_group(&mut self, index: usize, anchor: Rect, bw: usize, bh: usize) {
         let c = &self.config.components[index];
+        self.revision = self.revision.wrapping_add(1);
+        self.popup_selection = None;
+        if c.kind == Kind::Commands {
+            self.popup = Some((index, geometry::commands_popup(anchor, bw as i32, bh as i32,
+                c.items.len(), self.layout.menu_w.max(176), self.layout.menu_item_h.max(24),
+                self.visuals.group_padding)));
+            libdunit::println(&alloc::format!("gui_server: command menu={} open items={}", c.id, c.items.len()));
+            return;
+        }
         libdunit::println(&alloc::format!(
             "gui_server: shell group={} open entries={} presentation={}",
             c.id,
@@ -589,7 +649,8 @@ impl Shell {
                 effects.corner_radius = number(&panel.style, "corner-radius", fx.corner_radius);
                 effects.blur = panel.style.keyword("blur").map_or(fx.blur, |v| v == "true");
                 effects.panel_alpha = number(&panel.style, "opacity", fx.panel_alpha).clamp(0, 255);
-                effects.blur_radius=number(&panel.style,"blur-radius",fx.blur_radius).clamp(0,32);
+                let panel_glass=self.visuals.glass(&panel.style);
+                effects.blur_radius=number(&panel.style,"blur-radius",panel_glass.blur_radius(fx.blur_radius)).clamp(0,32);
                 effects.shadow=number(&panel.style,"shadow",fx.shadow).clamp(0,64);
                 effects.shadow_alpha=number(&panel.style,"shadow-opacity",fx.shadow_alpha).clamp(0,255);
                 effects.gradient=fx.gradient||panel.style.color("gradient-top").is_some()||panel.style.color("gradient-bottom").is_some();
@@ -598,7 +659,10 @@ impl Shell {
                 effects.corner_radius=panel_visual.radius.unwrap_or(effects.corner_radius);
                 if self.motion.has(1024+panel.index as u32,lua_policy::Property::Blur){effects.blur=panel_visual.blur>0;effects.blur_radius=panel_visual.blur;}
                 if self.motion.has(1024+panel.index as u32,lua_policy::Property::Shadow){effects.shadow=panel_visual.shadow;}
-                let bg=panel_visual.color.unwrap_or_else(||color(&panel.style,"background",theme.panel));
+                let bg=panel_visual.color.unwrap_or_else(||if panel_glass.physical() && panel.style.color("background").is_none(){
+                    crate::liquid_glass::adaptive_tint(back,bw,bh,bw,r,panel_glass,theme.panel_text)
+                }else{color(&panel.style,"background",theme.panel)});
+                if panel_glass.physical() && panel.style.number("opacity").is_none(){effects.panel_alpha=panel.opacity as i32;}
                 let gradient=(color(&panel.style,"gradient-top",0xff000000|shade(bg,self.visuals.panel_gradient_top)),color(&panel.style,"gradient-bottom",0xff000000|shade(bg,self.visuals.panel_gradient_bottom)));
                 if effects.shadow>0{draw_soft_shadow(&self.visuals,back,bw,bh,r.0,r.1,r.2,r.3,effects.corner_radius,effects.shadow,effects.shadow_alpha);}
                 let need = (r.2 * r.3).max(1) as usize;
@@ -606,7 +670,7 @@ impl Shell {
                     a.resize(need, 0);
                     b.resize(need, 0);
                 }
-                panel_background(back,bw,bh,r,bg,gradient,&effects,a,b);
+                panel_background(back,bw,bh,r,bg,gradient,&effects,panel_glass,a,b);
                 for cell in &panel.cells {
                     let c = &self.config.components[cell.component];
                     let r = cell.rect;
@@ -615,9 +679,10 @@ impl Shell {
                     }
                     let hot = in_rect(r, mx, my);
                     let focused_app = focused.and_then(|i| wins.get(i)).map(|w| w.app as usize);
-                    let active = matches!(c.kind, Kind::Apps | Kind::AppGroup)
-                        && focused_app
-                            .map_or(false, |app| self.app_indices[cell.component].contains(&app));
+                    let active = (c.kind == Kind::Commands &&
+                        self.popup.is_some_and(|(index, _)| index == cell.component))
+                        || (matches!(c.kind, Kind::Apps | Kind::AppGroup) && focused_app
+                            .is_some_and(|app| self.app_indices[cell.component].contains(&app)));
                     let style = if hot {
                         &cell.hover
                     } else if active {
@@ -635,12 +700,18 @@ impl Shell {
                     if !self.motion.has((cell.component+1)as u32,lua_policy::Property::Opacity){visual.opacity=visual.opacity*number(style,"opacity",255).clamp(0,255)as u32/255;}
                     let capture=geometry::intersect(r,(0,0,bw as i32,bh as i32));
                     if visual.opacity<255{self.animation_backing.clear();for y in capture.1..capture.1+capture.3{let start=y as usize*bw+capture.0 as usize;self.animation_backing.extend_from_slice(&back[start..start+capture.2 as usize]);}}
-                    if !self.motion.has((cell.component+1)as u32,lua_policy::Property::Blur){visual.blur=number(style,"blur-radius",0).clamp(0,32);}
+                    let glass=dunit_style::shell::GlassMaterial::from_style(style);
+                    if !self.motion.has((cell.component+1)as u32,lua_policy::Property::Blur){visual.blur=number(style,"blur-radius",glass.blur_radius(0)).clamp(0,32);}
                     if !self.motion.has((cell.component+1)as u32,lua_policy::Property::Shadow){visual.shadow=number(style,"shadow",0).clamp(0,64);}
-                    if visual.blur>0{let need=(r.2*r.3).max(1)as usize;if a.len()<need{a.resize(need,0);b.resize(need,0);}blur_region(back,bw,bh,r.0,r.1,r.2,r.3,visual.blur,1,a,b);}
+                    let component_radius=visual.radius.unwrap_or_else(||number(style,"corner-radius",glass.radius(fx.corner_radius)));
+                    if visual.blur>0 || glass.refraction>0 {
+                        let need=(r.2*r.3).max(1)as usize;
+                        if a.len()<need{a.resize(need,0);b.resize(need,0);}
+                        glass_backdrop(back,bw,bh,r,component_radius,visual.blur,1,glass,a,b);
+                    }
                     if visual.shadow>0{draw_soft_shadow(&self.visuals,back,bw,bh,r.0,r.1,r.2,r.3,visual.radius.unwrap_or(fx.corner_radius),visual.shadow,fx.shadow_alpha);}
-                    let background=visual.background.or_else(||style.color("background").map(|c|(c.a as u32)<<24|(c.r as u32)<<16|(c.g as u32)<<8|c.b as u32));
-                    if let Some(col)=background {
+                    let background=visual.background.or_else(||style.color("background").map(|c|(c.a as u32)<<24|(c.r as u32)<<16|(c.g as u32)<<8|c.b as u32)).or_else(||glass.physical().then(||crate::liquid_glass::adaptive_tint(back,bw,bh,bw,r,glass,theme.panel_text)));
+                    if let Some(col)=background.map(|c|glass.tint_argb(c)) {
                         fill_rrect(
                             back,
                             bw,
@@ -649,11 +720,12 @@ impl Shell {
                             r.1,
                             r.2,
                             r.3,
-                            visual.radius.unwrap_or_else(||number(style, "corner-radius", fx.corner_radius)),
+                            component_radius,
                             RR_ALL,
                             col,
                         );
                     }
+                    crate::liquid_glass::glint_interactive(back,bw,bh,r,component_radius,crate::liquid_glass::Material::from_style(glass),hot.then_some((mx,my)));
                     let fg=visual.color.unwrap_or_else(||color(style,"color",c.color.unwrap_or(theme.panel_text)));
                     let px = number(
                         style,
@@ -821,7 +893,7 @@ impl Shell {
                             px,
                             fg,
                         ),
-                        Kind::Button | Kind::Indicator => {
+                        Kind::Button | Kind::Indicator | Kind::Commands => {
                             text(&self.glyphs, back, bw, bh, font, r, &c.label, px, fg)
                         }
                         Kind::Container | Kind::Spacer => {}
@@ -832,18 +904,59 @@ impl Shell {
         }
         if let Some((index, r)) = self.popup {
             let c = &self.config.components[index];
-            fill_rrect(
-                back,
-                bw,
-                bh,
-                r.0,
-                r.1,
-                r.2,
-                r.3,
-                fx.corner_radius,
-                RR_ALL,
-                theme.menu,
-            );
+            if c.kind == Kind::Commands {
+                let mut glass = *fx;
+                glass.panel_alpha = fx.menu_alpha;
+                glass.corner_radius = fx.menu_radius();
+                let need = (r.2 * r.3).max(1) as usize;
+                if a.len() < need { a.resize(need, 0); b.resize(need, 0); }
+                if fx.shadow > 0 {
+                    draw_shape_shadow(&self.visuals, back, bw, bh, r.0, r.1, r.2, r.3,
+                        glass.corner_radius, fx.shadow, fx.shadow_alpha, true);
+                }
+                panel_background(back, bw, bh, r, theme.menu,
+                    (theme.menu, theme.menu), &glass, self.visuals.glass_material(), a, b);
+                let pointer_row = c.items.iter().enumerate().find(|(i, _)|
+                    in_rect(geometry::command_row(r, *i, c.items.len(), self.visuals.group_padding), mx, my))
+                    .map(|(i, _)| i);
+                for (i, item) in c.items.iter().enumerate() {
+                    let row = geometry::command_row(r, i, c.items.len(), self.visuals.group_padding);
+                    let selected = pointer_row.or(self.popup_selection) == Some(i);
+                    if selected {
+                        fill_rrect(back, bw, bh, row.0, row.1, row.2, row.3,
+                            self.visuals.hover_radius, RR_ALL, theme.menu_hover);
+                    }
+                    let mut tx = row.0 + 8;
+                    if let Some(app) = item.action.strip_prefix("launch:").and_then(|id|
+                        apps.apps.iter().position(|a| a.id == id)) {
+                        if let Some(icon) = icons.get(app).and_then(Option::as_ref) {
+                            let sz = (row.3 - 6).clamp(0, 20);
+                            if sz > 0 && row.2 > sz + 8 {
+                                blit_icon(back, bw, bh, &icon.pixels, icon.width,
+                                    icon.height, tx, row.1 + (row.3-sz)/2, sz, sz);
+                                tx += sz + 8;
+                            }
+                        }
+                    }
+                    if let Some(font) = font {
+                        let fg = if selected { 0xffffffff } else { theme.panel_text };
+                        let px = ly.panel_font_px as f32;
+                        let baseline = row.1 + (row.3 + ly.panel_font_px)/2 - 2;
+                        draw_text_ttf_alpha_clipped(back, bw, bh, font, tx, baseline, px,
+                            &item.label, fg, 255, row);
+                    }
+                }
+                return;
+            }
+            let optics=self.visuals.glass_material();
+            if optics.enabled() {
+                let mut glass=*fx;
+                glass.panel_alpha=fx.menu_alpha;
+                glass.corner_radius=fx.menu_radius();
+                panel_background(back,bw,bh,r,theme.menu,(theme.menu,theme.menu),&glass,optics,a,b);
+            } else {
+                fill_rrect(back,bw,bh,r.0,r.1,r.2,r.3,fx.corner_radius,RR_ALL,theme.menu);
+            }
             let ids = &self.app_indices[index];
             let hovered = ids
                 .iter()
@@ -893,41 +1006,13 @@ fn panel_background(
     color: u32,
     gradient:(u32,u32),
     fx: &Effects,
-    a: &mut [u32],
-    b: &mut [u32],
+    glass: dunit_style::shell::GlassMaterial,
+    a: &mut Vec<u32>,
+    b: &mut Vec<u32>,
 ) {
     let radius = fx.corner_radius.max(0).min(r.2 / 2).min(r.3 / 2);
-    let (x, y, w, h) = clip_to_screen(r.0, r.1, r.2, r.3, bw, bh);
-    if fx.blur && fx.blur_radius > 0 && fx.blur_iters > 0 && w * h <= a.len() && w * h <= b.len() {
-        for row in 0..h {
-            a[row * w..(row + 1) * w]
-                .copy_from_slice(&back[(y + row) * bw + x..(y + row) * bw + x + w]);
-        }
-        for _ in 0..fx.blur_iters {
-            box_h(a, b, w, h, fx.blur_radius as usize);
-            box_v(b, a, w, h, fx.blur_radius as usize);
-        }
-        let middle_rows = (r.1 + radius)..(r.1 + r.3 - radius);
-        let left = (r.0 + radius - x as i32).clamp(0, w as i32) as usize;
-        let right = (r.0 + r.2 - radius - x as i32).clamp(0, w as i32) as usize;
-        for row in 0..h {
-            let py = (y + row) as i32;
-            let start = (y + row) * bw + x;
-            let dst = &mut back[start..start + w];
-            // The box filters produce opaque RGB. Straight spans have full coverage.
-            let src = &a[row * w..(row + 1) * w];
-            if middle_rows.contains(&py) {
-                dst.copy_from_slice(src);
-                continue;
-            }
-            dst[left..right].copy_from_slice(&src[left..right]);
-            for col in (0..left).chain(right..w) {
-                let px = (x + col) as i32;
-                let coverage = rr_cov(px, py, r.0, r.1, r.2, r.3, radius, RR_ALL);
-                dst[col] = blend(dst[col], (coverage << 24) | (src[col] & 0x00ff_ffff));
-            }
-        }
-    }
+    glass_backdrop(back,bw,bh,r,radius,if fx.blur {fx.blur_radius}else{0},fx.blur_iters,glass,a,b);
+    let color=glass.tint_argb(color);
     let alpha = fx.panel_alpha.clamp(0, 255) * ((color >> 24) & 255) as i32 / 255;
     if fx.gradient {
         fill_rrect_grad(
@@ -947,6 +1032,8 @@ fn panel_background(
             ((alpha as u32) << 24) | (color & 0xFFFFFF),
         );
     }
+    glass_edge(back,bw,bh,r,radius,fx.glass_edge_alpha);
+    glass_specular(back,bw,bh,r,radius,glass);
 }
 
 fn paint_image(skin: &dunit_style::shell::Visuals, back: &mut [u32], bw: usize, bh: usize, r: Rect, icon: &dunit_image::Image) {
@@ -1036,7 +1123,7 @@ fn hand(
     let (dx, dy) = geometry::hand_endpoint(radius, phase, period);
     line(back, bw, bh, cx, cy, cx + dx, cy + dy, color);
 }
-fn line(
+pub(super) fn line(
     back: &mut [u32],
     bw: usize,
     bh: usize,

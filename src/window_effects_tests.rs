@@ -3,10 +3,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 #[path = "animation.rs"] mod animation;
-mod lua_policy {
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum Property { Opacity, X, Y, Width, Height, Scale, TranslationX, TranslationY, Blur, Shadow, CornerRadius, Color }
-}
+#[path = "lua_policy.rs"] mod lua_policy;
 #[derive(Clone, Copy, Default)]
 struct Theme { border_focused:u32,border_unfocused:u32,title_focused:u32,title_unfocused:u32 }
 fn report_genie(_:u32,_:usize){}
@@ -69,6 +66,24 @@ fn all_style_properties_keep_final_values_and_color_channels(){
     assert!(style.blur);assert_eq!((style.blur_radius,style.shadow,style.corner_radius),(7,12,17));
     assert_eq!(f.alpha(1,u64::MAX),127);
     assert!(!f.scalar(1,Opacity,1,1,-1,1,animation::Easing::linear()));
+}
+#[test]
+fn explicit_geometry_cancellation_drains_only_its_prior_geometry_tracks(){
+    use lua_policy::Property::*;
+    let mut effects=window_effects::Effects::new();
+    let w=window();
+    let mut other=w.clone();other.pid=w.pid+1;
+    let unit=animation::UNIT as i64;
+    assert!(effects.scalar(w.pid,X,10,500,40,90,animation::Easing::linear()));
+    assert!(effects.scalar(w.pid,Width,10,500,5,50,animation::Easing::linear()));
+    assert!(effects.scalar(w.pid,Scale,10,500,unit,2*unit,animation::Easing::linear()));
+    assert!(effects.scalar(w.pid,Opacity,10,500,unit,unit/2,animation::Easing::linear()));
+    assert!(effects.scalar(other.pid,TranslationY,10,500,0,9,animation::Easing::linear()));
+    assert!(effects.cancel_geometry(w.pid));
+    assert!(!effects.cancel_geometry(w.pid));
+    let commits=effects.take_geometry_commits(&[w.clone(),other.clone()],511);
+    assert_eq!(commits.len(),1);assert_eq!(commits[0].pid,other.pid);
+    assert_eq!(effects.alpha(w.pid,511),127);
 }
 #[test]
 fn snapshots_survive_client_buffer_retirement_and_reverse(){

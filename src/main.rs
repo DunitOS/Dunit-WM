@@ -42,7 +42,10 @@ mod desktop_motion;
 mod window_effects;
 fn report_genie(pid:u32,pixels:usize){libdunit::println(&alloc::format!("gui_server: genie rendered pid={} pixels={}",pid,pixels));}
 mod window_painter;
+mod corner_clip;
+mod liquid_glass;
 mod desktop_painter;
+mod desktop_widgets_v2;
 mod desktop_actions;
 
 use dwm_settings as settings;
@@ -220,6 +223,9 @@ fn run_desktop_session(
         }
     };
     let mut theme=shell.palette;let mut ly=shell.layout;let mut skin=shell.visuals;
+    let mut desktop_widgets=if compact {desktop_widgets_v2::DesktopWidgets::default()}
+        else {desktop_widgets_v2::DesktopWidgets::load(&cfg)};
+    let mut widget_capture:Option<desktop_widgets_v2::Hit>=None;
     let mut policy = cfg.policy;
     let mut apps: Applications = cfg.apps;
     if cfg.settings.from_file {
@@ -466,15 +472,18 @@ fn run_desktop_session(
     let mut scene_epoch=0u64;
     let mut damage_cache=damage_runtime::Cache::new();
     let mut reload_requested = pending_reload;
-    let mut reload_candidate:Option<(settings::Config,lua_policy::Preflight)>=None;
+    let mut reload_candidate:Option<(settings::Config,lua_policy::Preflight,alloc::boxed::Box<shell_runtime::Shell>,desktop_actions::LayoutInputs,usize,usize,usize)>=None;
     let mut menu_entries = apps.launcher.clone();
     let mut custom_menu_origin: Option<(i32,i32)> = None;
     let mut effects = window_effects::Effects::new();
     let mut desktop_tracks=shell_motion::Tracks::default();
     let mut workspace_layer=desktop_motion::Layer::default();
     let mut menu_closed_at=0u64;
+    let mut layout_inputs=desktop_actions::LayoutInputs::default();
+    let mut min_cache=desktop_actions::Minima::new(&skin,&policy,&apps);
     let mut event_engine = lua_policy::EventEngine::new();
-    event_engine.set_context(&shell.config,&apps);
+    event_engine.set_context(&shell.config,&apps,&policy);
+    event_engine.set_desktop_widget_context(desktop_widgets.identities());
     let mut observed: Vec<(u32,bool,bool,WinState)> = Vec::new();
     let mut observed_ws = current_ws;
     let mut observed_focus = None;
@@ -525,24 +534,51 @@ fn run_desktop_session(
             reload_requested=false;
             let candidate=settings::load_config();
             reload_candidate=None;
-            if !candidate.valid {ready_reload=Some(candidate);}
-            else {match lua_policy::Preflight::new(&candidate.settings.scripts,bw as u32,bh as u32,0){
-                Ok(probe)=>reload_candidate=Some((candidate,probe)),
-                Err(reason)=>libdunit::println(&alloc::format!("gui_server: settings reload rejected (Lua preflight {}) — keeping last good",reason)),
-            }}
+            if !candidate.valid {ready_reload=Some((candidate,None));}
+            else if wins.iter().any(|w|w.alive&&w.ws>=candidate.apps.workspaces){
+                libdunit::println("gui_server: settings reload rejected (a removed workspace still contains windows)");
+            }else{
+                let mode=candidate.settings.display;
+                let (cw,ch)=if mode!=applied_display&&mode.width!=0&&mode.height!=0{(mode.width as usize,mode.height as usize)}else{(bw,bh)};
+                match shell_runtime::Shell::prepare(&candidate,cw,ch){
+                    Err(e)=>libdunit::println(&alloc::format!("gui_server: shell reload rejected {e}")),
+                    Ok(staged)=>{
+                        let ws=current_ws.min(candidate.apps.workspaces.saturating_sub(1));
+                        let cache=desktop_actions::Minima::candidate(&staged.visuals,&candidate.policy,&apps,&candidate.apps);
+                        let mut inputs=desktop_actions::LayoutInputs::default();
+                        inputs.read(&wins,ws,cw,ch,&staged.insets,&cache,&staged.layout);
+                        match lua_policy::Preflight::new(&candidate.settings.scripts,inputs.width,inputs.height,ws,&inputs.minima){
+                            Ok(probe)=>reload_candidate=Some((candidate,probe,alloc::boxed::Box::new(staged),inputs,ws,cw,ch)),
+                            Err(reason)=>libdunit::println(&alloc::format!("gui_server: settings reload rejected (Lua preflight {}) — keeping last good",reason)),
+                        }
+                    }
+                }
+            }
         }
-        if let Some((_,probe))=&mut reload_candidate {
-            match probe.poll(){
+        if let Some((candidate,probe,staged,inputs,ws,cw,ch))=&mut reload_candidate {
+            match probe.poll(|next,event|desktop_actions::lua_snapshot(next,event,&wins,&z,current_ws,&apps,&desktop_actions::GeometryContext{bounds:desktop_actions::geometry_bounds(bw,bh,&ins),minimum:&min_cache,captured:drag.map(Capture::window)})){
                 lua_policy::PreflightPoll::Pending=>{},
-                lua_policy::PreflightPoll::Ready=>{ready_reload=reload_candidate.take().map(|(candidate,_)|candidate);},
+                lua_policy::PreflightPoll::Ready=>{
+                    let active=current_ws.min(candidate.apps.workspaces.saturating_sub(1));
+                    let cache=desktop_actions::Minima::candidate(&staged.visuals,&candidate.policy,&apps,&candidate.apps);
+                    let mut current=desktop_actions::LayoutInputs::default();
+                    current.read(&wins,active,*cw,*ch,&staged.insets,&cache,&staged.layout);
+                    if wins.iter().any(|w|w.alive&&w.ws>=candidate.apps.workspaces){
+                        libdunit::println("gui_server: settings reload rejected (a removed workspace still contains windows)");reload_candidate=None;
+                    }else if candidate.settings.scripts.enabled && (active!=*ws||current!=*inputs) {
+                        reload_candidate=None;reload_requested=true;
+                    }else{
+                        ready_reload=reload_candidate.take().map(|(cfg,_,s,_,_,_,_)|(cfg,Some(s)));
+                    }
+                },
                 lua_policy::PreflightPoll::Failed(reason)=>{libdunit::println(&alloc::format!("gui_server: settings reload rejected (Lua preflight {}) — keeping last good",reason));notify_post(&mut notifs,&notifications,animation_now,"Configuration reload rejected: Lua script failed. Previous desktop retained.");reload_candidate=None;}
             }
         }
-        if let Some(ncfg)=ready_reload {
+        if let Some((ncfg,staged))=ready_reload {
             let next_font=load_font_path(ncfg.settings.desktop.font.as_str());
-            let next_shell=if ncfg.valid {
-                shell_runtime::Shell::prepare(&ncfg,bw,bh).and_then(|mut shell|{
-                    let layout=shell.layout;shell.prepare_text(next_font.as_ref(),&ncfg.apps,&layout)?;Ok(shell)})
+            let next_shell=if let Some(staged)=staged {
+                let mut shell=*staged;let layout=shell.layout;
+                shell.prepare_text(next_font.as_ref(),&ncfg.apps,&layout).map(|_|shell)
             }else{Err(alloc::string::String::from("invalid config"))};
             if let Err(error) = &next_shell { libdunit::println(&alloc::format!("gui_server: shell reload rejected {}",error)); }
             let mut next_icon_theme = if ncfg.valid {
@@ -553,6 +589,10 @@ fn run_desktop_session(
                 libdunit::println("gui_server: settings reload rejected (invalid config) — keeping last good");
             } else {
                 // Re-enter with fresh display resources; clients retain placement below.
+                let mut next_widgets=desktop_widgets_v2::DesktopWidgets::load(&ncfg);
+                next_widgets.adopt_states(&desktop_widgets);
+                desktop_widgets=next_widgets;
+                widget_capture=None;
                 if ncfg.settings.display != applied_display
                     && ncfg.settings.display.width != 0
                     && ncfg.settings.display.height != 0
@@ -633,7 +673,9 @@ fn run_desktop_session(
                 for win in &mut wins {win.app=apps.apps.get(win.app as usize).and_then(|old|ncfg.apps.apps.iter().position(|new|new.id==old.id)).map(|index|index as u8).unwrap_or(u8::MAX);}
                 for client in clients.iter_mut(){client.app=apps.apps.get(client.app as usize).and_then(|old|ncfg.apps.apps.iter().position(|new|new.id==old.id)).map(|index|index as u8).unwrap_or(u8::MAX);}
                 apps = ncfg.apps;
-                event_engine.set_context(&shell.config,&apps);
+                min_cache=desktop_actions::Minima::new(&skin,&policy,&apps);
+                event_engine.set_context(&shell.config,&apps,&policy);
+    event_engine.set_desktop_widget_context(desktop_widgets.identities());
                 menu_entries = apps.launcher.clone();
                 custom_menu_origin = None;
                 // Refresh work-area insets with the shell configuration.
@@ -804,7 +846,7 @@ fn run_desktop_session(
         // Route every queued transition in order, bounded independently of
         // queue refill. A stationary pass still reconciles moved window geometry.
         shell_clicks.clear();
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active);
+        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
         pointer_modes.service(clients,if transfers.active().is_some()||drag.is_some(){None}else{keyboard_lifecycle.current()});
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
@@ -868,6 +910,29 @@ fn run_desktop_session(
         let release = !left && prev_left;
         let right = m.right();
         let rpress = right && !prev_right;
+        desktop_widgets.reflow(bw,bh,&ins);
+        if wg.enabled && !desktop_widgets.empty() {desktop_widgets.refresh(animation_now,animation_clock.is_some());}
+        // Widgets are below clients and shell overlays. Exact window mask and
+        // live workspace geometry decide whether this input can reach them.
+        let widget_input=wg.enabled && !pointer_modes.hidden() && !menu_open && !qs_open
+            && !switcher.active && !shell.commands_open() && !shell.contains(mx,my)
+            && notifs.is_empty() && drag.is_none() && transfers.active().is_none()
+            && !desktop_motion::changed(&workspace_input,bw,bh);
+        let unobscured=widget_input && !z.iter().rev().any(|&wi|{
+            let w=&wins[wi];w.alive && !w.minimized && w.ws==current_ws &&
+                !effects.covers(w.pid,animation_now) &&
+                window_painter::accepts_point(&effects,w,animation_now,&theme,&fx,wx,wy,false)
+        });
+        let widget_hit=if unobscured {desktop_widgets.hit(wx,wy,&fx,skin.glass_material())}else{None};
+        desktop_widgets.set_hover(widget_hit);
+        desktop_widgets.set_pointer(unobscured.then_some((wx,wy)),&fx,skin.glass_material());
+        if !left || !wg.enabled || menu_open || qs_open || switcher.active || shell.commands_open()
+            || drag.is_some() || transfers.active().is_some() || pointer_modes.hidden() {
+            widget_capture=None;
+        }else if let Some(hit)=widget_capture{
+            if hit.slider{let _=desktop_widgets.activate(hit,wx);}
+        }
+
 
         // Recompute shell anchors after a live layout change.
         let panel_rect = panel_strip(&ly, &ins, panel_edge, bw, bh);
@@ -880,7 +945,7 @@ fn run_desktop_session(
         let (qs_applet,qs_edge)=active_qs_anchor.or_else(||shell.first_quicksettings_anchor()).unwrap_or(((0,0,0,0),panel_edge));
         let in_shell = |x: i32, y: i32| shell.contains(x,y);
 
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active);
+        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
         // --- Right-button press: forward to the content window under the cursor
@@ -891,7 +956,7 @@ fn run_desktop_session(
             while zi > 0 {
                 zi -= 1;
                 let wi = z[zi];
-                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].pid,animation_now) && effects.input_geometry(&wins[wi],animation_now).in_content(wx,wy) {
+                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].pid,animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, true) {
                     z.retain(|&i| i != wi);
                     z.push(wi);
                     sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,false);
@@ -908,9 +973,10 @@ fn run_desktop_session(
             // other click just dismisses the menu. Either way the menu closes
             // and the click is consumed (never reaches a window).
             let mut chosen: Option<usize> = None;
+            let mask = corner_clip::Shape::new(menu_view.rect,menu_view.radius.unwrap_or(fx.menu_radius()));
             for i in 0..menu_entries.len() {
                 let r = menu_item_rect(&menu_ly, menu_org, i as i32);
-                if in_rect(r, mx, my) {
+                if mask.contains(mx,my) && in_rect(r, mx, my) {
                     chosen = Some(i);
                     break;
                 }
@@ -926,13 +992,21 @@ fn run_desktop_session(
             }
         } else if press && qs_open {
             // Toggle the same effect and widget flags used by painting.
-            let flyout = qs_flyout_rect(&ly, &skin, qs_edge, qs_applet, 2);
-            if in_rect(qs_row_rect(&ly, &skin, flyout, 0), mx, my) {
+            let flyout = qs_flyout_rect(&ly, &skin, qs_edge, qs_applet, quicksettings.tiles, bw, bh);
+            if in_rect(qs_row_rect(&ly, &skin, flyout, 0, quicksettings.tiles), mx, my) {
                 fx.blur = !fx.blur;
                 libdunit::println(&alloc::format!("gui_server: quicksettings blur={}", fx.blur as u32));
-            } else if in_rect(qs_row_rect(&ly, &skin, flyout, 1), mx, my) {
+            } else if in_rect(qs_row_rect(&ly, &skin, flyout, 1, quicksettings.tiles), mx, my) {
                 wg.enabled = !wg.enabled;
                 libdunit::println(&alloc::format!("gui_server: quicksettings widgets={}", wg.enabled as u32));
+            } else if quicksettings.tiles {
+                let app = if in_rect(qs_row_rect(&ly,&skin,flyout,2,true),mx,my) { Some("gui_stat") }
+                    else if in_rect(qs_row_rect(&ly,&skin,flyout,3,true),mx,my) { Some("gui_settings") }
+                    else { None };
+                if let Some(id)=app.and_then(|id|apps.apps.iter().position(|a|a.id==id)) {
+                    try_launch(server,clients,&apps,id,current_ws,&mut next_id,ly.max_windows,
+                        &mut notifs,&notifications,animation_now);
+                }
             }
             qs_open = false;
         } else if press && shell.contains(mx,my) {
@@ -967,13 +1041,28 @@ fn run_desktop_session(
                     }
                 }
             }
+        } else if press && widget_hit.is_some() {
+            if let Some(hit)=widget_hit {
+                if hit.slider {widget_capture=Some(hit);}
+                if scripts.enabled {shell_clicks.push((hit.target,true));}
+                if let Some(command)=desktop_widgets.activate(hit,wx) {
+                    desktop_actions::run(command,&mut desktop_actions::Context{
+                        session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,
+                        apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,
+                        duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,
+                        ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,
+                        menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,
+                        next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});
+                }
+                libdunit::println(&alloc::format!("gui_server: desktop widget clicked target={} revision={}",hit.target,desktop_widgets.revision()));
+            }
         } else if press {
             let mut hit: Option<usize> = None;
             let mut zi = z.len();
             while zi > 0 {
                 zi -= 1;
                 let wi = z[zi];
-                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].pid,animation_now) && effects.input_geometry(&wins[wi],animation_now).contains(wx,wy) {
+                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].pid,animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, false) {
                     hit = Some(wi);
                     break;
                 }
@@ -1046,6 +1135,14 @@ fn run_desktop_session(
                 advance_window_capture(server, clients, &mut wins[wi], capture,
                                        (wx, wy), (bw, bh), &ins, minimum);
                 if !left {
+                    // Report only a completed WM-owned titlebar drag. Client
+                    // pointer input, application grabs and edges are untouched.
+                    if scripts.enabled&&!scripts.events.as_str().is_empty(){
+                        if let Some(direction)=capture.gesture((wx,wy)){
+                            let event=lua_policy::Event{name:"gesture",window_id:wins[wi].pid,target:direction};
+                            if let Err(e)=event_engine.submit(event){libdunit::println(&alloc::format!("gui_server: Lua gesture rejected {e}"));}
+                        }
+                    }
                     session_remember(&mut session, &apps, &wins[wi]);
                     session.persist();
                     drag = None;
@@ -1053,7 +1150,7 @@ fn run_desktop_session(
             }
         }
 
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active);
+        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
         // --- Pointer focus + motion routed to the topmost content window ---
@@ -1065,7 +1162,7 @@ fn run_desktop_session(
             while zi > 0 {
                 zi -= 1;
                 let wi = z[zi];
-                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].pid,animation_now) && effects.input_geometry(&wins[wi],animation_now).in_content(wx,wy) {
+                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].pid,animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, true) {
                     c = Some(wi);
                     break;
                 }
@@ -1166,7 +1263,7 @@ fn run_desktop_session(
             if ev.pressed&&ev.scancode==SC_ESC&&transfers.active().is_some(){transfers.cancel();continue;}
             // Synchronize before every key, not once per frame: a preceding
             // shortcut or switcher commit may already have raised another window.
-            sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active);
+            sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
             if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
             let key_observation=keyboard_lifecycle.observe(ev.scancode,ev.pressed);
             if let Some(pid)=key_observation.released_to {
@@ -1175,6 +1272,16 @@ fn run_desktop_session(
             if qs_open && ev.pressed && ev.scancode == SC_ESC {
                 qs_open = false;
                 active_qs_anchor = None;
+                continue;
+            }
+            if shell.commands_open() {
+                if ev.pressed {
+                    if let Some(command)=shell.commands_key(ev.scancode) {
+                        if let Ok(action)=settings::policy::action(&command,&apps){
+                            desktop_actions::run(action,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});
+                        }
+                    }
+                }
                 continue;
             }
             // The switcher consumes its chord so it cannot leak into the client key stream.
@@ -1245,8 +1352,16 @@ fn run_desktop_session(
             }
 
             // Apply configured global shortcuts before resolving client keyboard focus.
-            let custom=if ev.pressed {policy.bindings.iter().find(|b|b.scancode==ev.scancode&&b.modifiers==ev.mods).map(|b|b.action.clone())}else{None};
-            if let Some(action)=custom {desktop_actions::run(action,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});continue;}
+            let custom=if ev.pressed {policy.bindings.iter().enumerate().find(|(_,b)|b.scancode==ev.scancode&&b.modifiers==ev.mods).map(|(i,b)|(i,b.action.clone()))}else{None};
+            if let Some((index,settings::policy::Action::LuaKey))=&custom {
+                if key_observation.fresh && scripts.enabled && !scripts.events.as_str().is_empty(){
+                    let event=lua_policy::Event{name:"keybind",window_id:0,target:*index as u32+1};
+                    if let Err(e)=event_engine.submit(event){libdunit::println(&alloc::format!("gui_server: Lua keybind rejected {e}"));}
+                    else{libdunit::println(&alloc::format!("gui_server: Lua keybind pressed {}",policy.bindings[*index].id));}
+                }
+                continue;
+            }
+            if let Some((_,action))=custom {desktop_actions::run(action,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});continue;}
             let action=match match_shortcut(ev.scancode,ev.mods,ev.pressed,&shortcuts,apps.workspaces){
                 ShortcutAction::Workspace(ws)=>Some(settings::policy::Action::Workspace(ws)),ShortcutAction::Launcher=>Some(settings::policy::Action::Launcher),
                 ShortcutAction::CloseWindow=>Some(settings::policy::Action::Close),ShortcutAction::MaximizeWindow=>Some(settings::policy::Action::Maximize),ShortcutAction::None=>None};
@@ -1258,7 +1373,7 @@ fn run_desktop_session(
             // Re-resolve after shortcuts have changed z/workspace. Negotiated
             // clients suppress held repeats that began in an earlier focus
             // scope; the legacy make-only stream remains unchanged.
-            sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active);
+            sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
             if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
             if let Some(wi) = keyboard_window(&wins,&z,current_ws) {
                 let pid=wins[wi].pid;
@@ -1268,7 +1383,7 @@ fn run_desktop_session(
                 }
             }
         }
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active);
+        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
         performance.finish(performance::Stage::Input, perf_input);
@@ -1295,7 +1410,8 @@ fn run_desktop_session(
                     None if win.alive=>Some("window_open"),
                     Some(old) if old.1&&!win.alive=>Some("window_close"),
                     Some(old) if old.2!=win.minimized=>Some(if win.minimized{"window_minimize"}else{"window_restore"}),
-                    Some(old) if old.3!=win.state=>Some("window_maximize"),_=>None,
+                    Some(old) if old.3!=WinState::Maximized&&win.state==WinState::Maximized=>Some("window_maximize"),
+                    Some(old) if old.3==WinState::Maximized&&win.state!=WinState::Maximized=>Some("window_restore"),_=>None,
                 };
                 if let Some(name)=name {let _=event_engine.submit(lua_policy::Event{name,window_id:win.pid,target:win.app as u32+1});}
             }
@@ -1308,24 +1424,37 @@ fn run_desktop_session(
             if hover!=hovered_component {if let Some((target,_))=hover {let _=event_engine.submit(lua_policy::Event{name:"panel_hover",window_id:0,target});}hovered_component=hover;}
             for (target,widget) in shell_clicks.drain(..) {let _=event_engine.submit(lua_policy::Event{name:if widget{"widget_click"}else{"panel_click"},window_id:0,target});}
             for target in shell.due_widget_updates(animation_now){let _=event_engine.submit(lua_policy::Event{name:"widget_update",window_id:0,target});}
+            if wg.enabled {
+                for target in desktop_widgets.due_lua(animation_now,animation_clock.is_some()){
+                    let _=event_engine.submit(lua_policy::Event{name:"widget_update",window_id:0,target});
+                }
+            }
             observed.clear();observed.extend(wins.iter().map(|w|(w.pid,w.alive,w.minimized,w.state)));
             observed_ws=current_ws;observed_focus=focus;observed_menu=menu_open;
         }
-        match event_engine.poll(&scripts,scripts.events.as_str()) {
+        match event_engine.poll(&scripts,scripts.events.as_str(),|next,event|desktop_actions::lua_snapshot(next,event,&wins,&z,current_ws,&apps,&desktop_actions::GeometryContext{bounds:desktop_actions::geometry_bounds(bw,bh,&ins),minimum:&min_cache,captured:drag.map(Capture::window)})) {
             lua_policy::EventPoll::Pending=>{},
             lua_policy::EventPoll::Failed(reason)=>libdunit::println(&alloc::format!("gui_server: Lua event rejected {}; native animation retained",reason)),
-            lua_policy::EventPoll::Ready(actions,commands,widgets)=>'batch:{
-                let commands:Result<Vec<_>,_>=commands.iter().map(|command|settings::policy::action(command,&apps)).collect();
+            lua_policy::EventPoll::Ready(actions,commands,widgets,grants)=>'batch:{
+                let commands=desktop_actions::prepare_lua_actions(&commands,&grants,&wins,current_ws,&apps,&desktop_actions::GeometryContext{bounds:desktop_actions::geometry_bounds(bw,bh,&ins),minimum:&min_cache,captured:drag.map(Capture::window)});
                 let Ok(commands)=commands else {libdunit::println("gui_server: Lua command rejected; native state retained");break 'batch;};
+                if desktop_actions::geometry_animations_conflict(&commands,&actions){
+                    libdunit::println("gui_server: Lua geometry animation conflict; native state retained");break 'batch;
+                }
                 let mut actions=actions;
                 if !fx.anim||animation_clock.is_none(){for action in &mut actions{action.duration_ms=0;}}
                 let mut next_desktop_tracks=desktop_tracks.clone();
                 for action in actions.iter().filter(|a|a.window_id==0&&(513..=515).contains(&a.target)){if next_desktop_tracks.submit(action,animation_now).is_err(){libdunit::println("gui_server: desktop animation budget rejected");break 'batch;}}
-                if let Err(error)=shell.apply_response(&actions,&widgets,animation_now,font.as_ref(),&apps,&ly){libdunit::println(&alloc::format!("gui_server: Lua scene batch rejected {}",error));break 'batch;}
+                let (desktop_updates,panel_updates):(Vec<_>,Vec<_>)=widgets.into_iter()
+                    .partition(|u|desktop_widgets_v2::is_desktop_target(u.target));
+                if let Err(error)=desktop_widgets.validate_updates(&desktop_updates){libdunit::println(&alloc::format!("gui_server: Lua desktop widget batch rejected {}",error));break 'batch;}
+                if let Err(error)=shell.apply_response(&actions,&panel_updates,animation_now,font.as_ref(),&apps,&ly){libdunit::println(&alloc::format!("gui_server: Lua scene batch rejected {}",error));break 'batch;}
+                // Validated all targets before applying either side.
+                let _=desktop_widgets.apply_updates(&desktop_updates);
                 desktop_tracks=next_desktop_tracks;
-                for update in &widgets{if let Some(component)=shell.config.components.get(update.target as usize-1){libdunit::println(&alloc::format!("gui_server: widget updated component={} text={}",component.id,component.label));}}
+                for update in &panel_updates{if let Some(component)=shell.config.components.get(update.target as usize-1){libdunit::println(&alloc::format!("gui_server: widget updated component={} text={}",component.id,component.label));}}
                 for action in actions.iter().filter(|a|a.window_id==0){libdunit::println(&alloc::format!("gui_server: component animation committed target={}",action.target));}
-                for command in commands {desktop_actions::run(command,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});}
+                for command in commands {desktop_actions::run_lua(command,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});}
                 for mut action in actions {
                 if !fx.anim||animation_clock.is_none(){action.duration_ms=0;}
                 if action.window_id==0{continue;}
@@ -1361,25 +1490,14 @@ fn run_desktop_session(
         // until an explicit retile action, so policy cannot fight the pointer.
         let mut lua_failure = None;
         if scripts.enabled {
-            let ids: Vec<u32> = wins
-                .iter()
-                .filter(|w| {
-                    w.alive
-                        && !w.minimized
-                        && w.ws == current_ws
-                        && !w.lua_floating
-                        && w.state != WinState::Maximized
-                })
-                .map(|w| w.pid)
-                .collect();
-            let width = (bw as i32 - ins.left - ins.right).max(1) as u32;
-            let height = (bh as i32 - ins.top - ins.bottom).max(1) as u32;
-            let changed = lua_requests.begin(&ids, width, height, current_ws);
+            layout_inputs.read(&wins,current_ws,bw,bh,&ins,&min_cache,&ly);
+            let(ids,width,height,minima)=(&layout_inputs.ids,layout_inputs.width,layout_inputs.height,&layout_inputs.minima);
+            let changed = lua_requests.begin_context(&ids, width, height, current_ws,&minima);
             if changed {
                 lua_expected.clear();
                 lua_engine.cancel();
                 if !ids.is_empty() {
-                    if let Err(reason) = lua_engine.start(&scripts, width, height, ids.len()) {
+                    if let Err(reason) = lua_engine.start_context(&scripts, width, height, current_ws,&minima) {
                         lua_failure = Some(reason);
                     }
                 }
@@ -1452,7 +1570,7 @@ fn run_desktop_session(
             lua_expected.clear();
             lua_ease_out = false;
             let mut restored = 0usize;
-            for win in wins.iter_mut().filter(|w| w.alive) {
+            for win in wins.iter_mut().filter(|w|w.alive&&!w.minimized&&w.ws==current_ws&&lua_requests.owns_failure(w.pid,w.ws)){
                 if win.state == WinState::Tiled {
                     win.motion = None;
                     set_window_state(server, clients, win, WinState::Floating,
@@ -1487,7 +1605,7 @@ fn run_desktop_session(
         }
 
         // Policy/Lua commands may have changed focus after keyboard dispatch.
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active);
+        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
         if let Some(deadline) = pending_presentation.take() {
@@ -1527,13 +1645,13 @@ fn run_desktop_session(
             lua_ease_out,
         );
         let mut desktop_widget_stats=libdunit::SystemStats::default();
-        let desktop_widget_stats_valid=wg.enabled&&!desk_widgets.is_empty()
+        let desktop_widget_stats_valid=((wg.enabled&&!desk_widgets.is_empty()) || (qs_open&&quicksettings.tiles))
             &&libdunit::get_system_stats(&mut desktop_widget_stats)>=0;
         let widget_seconds=if desktop_widget_stats_valid&&desktop_widget_stats.uptime_hz>0 {
             desktop_widget_stats.uptime_ticks/desktop_widget_stats.uptime_hz
         }else{0};
         let workspace_damage_view=desktop_tracks.sample(desktop_motion::WORKSPACE,(0,0,bw as i32,bh as i32),animation_now);
-        let damage_blocked=transfers.active().is_some()||menu_open||menu_was_open||qs_open||switcher.active||notifs_animating
+        let damage_blocked=transfers.active().is_some()||shell.commands_open()||menu_open||menu_was_open||qs_open||switcher.active||notifs_animating
             ||(menu_closed_at!=0&&animation_now.saturating_sub(menu_closed_at)<damage_duration as u64)
             ||animation::progress(animation_now,ws_switch_tick,damage_duration,lua_ease_out)<255
             ||desktop_tracks.animating(animation_now)||desktop_motion::changed(&workspace_damage_view,bw,bh);
@@ -1543,10 +1661,11 @@ fn run_desktop_session(
         // hiding the host cursor without compositing cursorq onto the scanout.
         let sw_cursor = cursor_wanted && (!scanout.hw_cursor_active() || pointer.relative);
         let cursor_updated = scanout.move_cursor(mx, my, cursor_wanted && !sw_cursor);
-        let overlay_open = menu_open || menu_was_open || qs_open || switcher.active || !notifs.is_empty() || transfers.active().is_some();
+        let overlay_open = shell.commands_open() || menu_open || menu_was_open || qs_open || switcher.active || !notifs.is_empty() || transfers.active().is_some();
+        let widget_refraction=wg.enabled&&desktop_widgets.refractive(&skin);
         let perf_compose = performance.begin_compose();
         let direct = scanout.try_direct_scanout(
-            bw, bh, damage_blocked || sw_cursor, overlay_open,
+            bw, bh, damage_blocked || sw_cursor || shell.refractive() || widget_refraction, overlay_open,
             &wins, &z, current_ws, clients, &effects,
             animation_now, &theme, &fx, damage_duration,
             &mut damage_cache, &mut performance,
@@ -1566,6 +1685,8 @@ fn run_desktop_session(
                 shell:&shell,window_effects:&effects,blocked:damage_blocked,
                 trace: damage_trace,
                 widgets:(wg.enabled,widget_seconds,desktop_widget_stats.memory_used_percent(),desktop_widget_stats.live_processes()),
+                widget_revision:if wg.enabled{desktop_widgets.revision()}else{0},
+                widget_refraction,
                 notif_sig,
                 notif_blockers:&notif_blockers,
                 shared_back_handle,
@@ -1610,6 +1731,7 @@ fn run_desktop_session(
                     workspace_layer: &mut workspace_layer,
                     widgets_enabled: wg.enabled,
                     desk_widgets: &desk_widgets,
+                    desktop_widgets: &desktop_widgets,
                     desktop_widget_stats,
                     desktop_widget_stats_valid,
                     mx,
@@ -1628,6 +1750,7 @@ fn run_desktop_session(
                     menu_view,
                     switcher: &switcher,
                     quicksettings_enabled: quicksettings.enabled,
+                    quicksettings_tiles: quicksettings.tiles,
                     qs_open,
                     qs_edge,
                     qs_applet,

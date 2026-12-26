@@ -267,6 +267,12 @@ pub(super) fn fill_rrect_grad_cutout(
 /// interior [x,y,w,h] is skipped — it gets overdrawn, so shadowing it is wasted
 /// work (this is the bulk of the pixels, so skipping keeps the effect cheap).
 pub(super) fn draw_soft_shadow(skin: &dunit_style::shell::Visuals, buf: &mut [u32], bw: usize, bh: usize, x: i32, y: i32, w: i32, h: i32, r: i32, spread: i32, alpha: i32) {
+    draw_shape_shadow(skin,buf,bw,bh,x,y,w,h,r,spread,alpha,false);
+}
+
+/// Rounded clients leave four transparent holes inside the bounding box.
+/// Shade those too; the straight interior still skips directly to the far edge.
+pub(super) fn draw_shape_shadow(skin: &dunit_style::shell::Visuals, buf: &mut [u32], bw: usize, bh: usize, x: i32, y: i32, w: i32, h: i32, r: i32, spread: i32, alpha: i32, rounded:bool) {
     if spread <= 0 || alpha <= 0 {
         return;
     }
@@ -285,8 +291,18 @@ pub(super) fn draw_soft_shadow(skin: &dunit_style::shell::Visuals, buf: &mut [u3
             let mut px = x0;
             while px < x1 {
                 if in_row && px >= x && px < x + w {
-                    px = x + w; // jump past the opaque window interior
-                    continue;
+                    let cr = r.clamp(0, w.min(h).max(0)/2);
+                    if !rounded || cr==0 || (py>=y+cr && py<y+h-cr) {
+                        px = x + w;
+                        continue;
+                    }
+                    if px>=x+cr && px<x+w-cr {
+                        px=x+w-cr;
+                        continue;
+                    }
+                    // Shadow follows the underlying surface; the later
+                    // silhouette compositing masks it once, including AA edges.
+                    if rr_cov(px,py,x,y,w,h,cr,RR_ALL)==255 { px+=1; continue; }
                 }
                 let cov = rr_cov(px, py, lx, ly2, lw, lh, lr, RR_ALL);
                 if cov > 0 {
@@ -307,6 +323,12 @@ pub(super) use dunit_render::blur::{box_h, box_v};
 /// allocated once by the caller; a region larger than the scratch is skipped.
 /// `iters` box passes ≈ a Gaussian. Integer-only, O(region) per pass.
 pub(super) fn blur_region(buf: &mut [u32], bw: usize, bh: usize, rx: i32, ry: i32, rw: i32, rh: i32, radius: i32, iters: i32, tmp_a: &mut [u32], tmp_b: &mut [u32]) {
+    blur_rounded_region(buf,bw,bh,rx,ry,rw,rh,radius,iters,0,tmp_a,tmp_b);
+}
+
+/// Filter the sampled underlay, but composite through the same coverage used
+/// by the subsequent fill. No rectangular halo outside glass panes.
+pub(super) fn blur_rounded_region(buf: &mut [u32], bw: usize, bh: usize, rx: i32, ry: i32, rw: i32, rh: i32, radius: i32, iters: i32, corner: i32, tmp_a: &mut [u32], tmp_b: &mut [u32]) {
     if radius <= 0 || iters <= 0 {
         return;
     }
@@ -335,7 +357,30 @@ pub(super) fn blur_region(buf: &mut [u32], bw: usize, bh: usize, rx: i32, ry: i3
     for yy in 0..h {
         let sr = yy * w;
         let dr = (y0 + yy) * bw + x0;
-        buf[dr..dr + w].copy_from_slice(&tmp_a[sr..sr + w]);
+        super::corner_clip::write_filtered_row(&mut buf[dr..dr+w],&tmp_a[sr..sr+w],
+            x0 as i32,(y0+yy) as i32,(rx,ry,rw,rh),corner);
+    }
+}
+
+/// One-pixel inside specular rim. Use the exact difference between two
+/// rounded coverages and avoid scanning the fully covered interior.
+pub(super) fn glass_edge(buf:&mut [u32], bw:usize, bh:usize, rect:(i32,i32,i32,i32), radius:i32, alpha:i32) {
+    if alpha <= 0 { return; }
+    let (x,y,w,h)=rect;
+    if w<3 || h<3 { return; }
+    let r = radius.clamp(0,w.min(h)/2);
+    for py in y.max(0)..(y+h).min(bh as i32) {
+        let edge = if py == y || py == y+h-1 { w } else if py < y+r+1 || py >= y+h-r-1 { r+1 } else { 1 };
+        let left = (x+edge).min(x+w);
+        let right = (x+w-edge).max(left);
+        for px in (x.max(0)..left.min(bw as i32)).chain(right.max(0)..(x+w).min(bw as i32)) {
+            let outer=rr_cov(px,py,x,y,w,h,r,RR_ALL);
+            let inner=if px>x && px<x+w-1 && py>y && py<y+h-1 {
+                rr_cov(px,py,x+1,y+1,w-2,h-2,(r-1).max(0),RR_ALL)
+            } else { 0 };
+            let op=outer.saturating_sub(inner)*alpha.min(255) as u32/255;
+            if op>0 { blend_pixel(buf,bw,bh,px,py,(op<<24)|0xffffff); }
+        }
     }
 }
 
@@ -460,20 +505,34 @@ pub(super) fn menu_item_rect(ly: &Layout, origin: (i32, i32), i: i32) -> (i32, i
 
 /// Quick-settings flyout card: `rows` toggle rows flying out PERPENDICULAR to the
 /// panel edge from the applet cell (same convention as the launcher `menu_origin`).
-pub(super) fn qs_flyout_rect(ly: &Layout, skin: &dunit_style::shell::Visuals, edge: Edge, applet: (i32, i32, i32, i32), rows: i32) -> (i32, i32, i32, i32) {
-    let (ax, ay, aw, _ah) = applet;
-    let (w,h) = skin.qs_size(ly.menu_item_h, rows);
-    match edge {
-        Edge::Top => (ax, ay + applet.3, w, h),
-        Edge::Bottom => (ax, ay - h, w, h),
-        Edge::Left => (ax + aw, ay, w, h),
-        Edge::Right => (ax - w, ay, w, h),
-    }
+pub(super) fn qs_flyout_rect(ly: &Layout, skin:&dunit_style::shell::Visuals, edge:Edge,
+    applet:(i32,i32,i32,i32), tiles:bool, bw:usize, bh:usize)->(i32,i32,i32,i32) {
+    let (ax,ay,aw,ah)=applet;
+    let (w,h) = skin.qs_size(ly.menu_item_h, if tiles { 6 } else { 2 });
+    let (w,h) = (w.min(bw as i32),h.min(bh as i32));
+    let (x,y) = match edge {
+        Edge::Top => (ax,ay+ah),
+        Edge::Bottom => (ax,ay-h),
+        Edge::Left => (ax+aw,ay),
+        Edge::Right => (ax-w,ay),
+    };
+    (x.clamp(0,bw as i32-w),y.clamp(0,bh as i32-h),w,h)
 }
 
-/// Rect of the i-th quick-settings flyout row (a toggle line).
-pub(super) fn qs_row_rect(ly: &Layout, skin: &dunit_style::shell::Visuals, flyout: (i32, i32, i32, i32), i: i32) -> (i32, i32, i32, i32) {
-    skin.qs_row(flyout, ly.menu_item_h, i)
+/// Geometry is shared by hit testing and paint, including the gutter.
+pub(super) fn qs_row_rect(ly:&Layout,skin:&dunit_style::shell::Visuals,
+    rect:(i32,i32,i32,i32), i:i32, tiles:bool)->(i32,i32,i32,i32) {
+    if !tiles { return skin.qs_row(rect,ly.menu_item_h,i); }
+    let p=skin.qs_padding.min(rect.2/6).min(rect.3/4);
+    let span=(rect.2-3*p).max(0);
+    let w=span/2;
+    let unit=((rect.3-2*p)/6).max(0);
+    let y=rect.1+p+unit;
+    match i {
+        0|1 => (rect.0+p+i*(w+p),y,if i==0 { w } else { span-w },2*unit),
+        2 => (rect.0+p, y+2*unit+p, rect.2-2*p,(2*unit-p).max(0)),
+        _ => (rect.0+p,y+4*unit+p,rect.2-2*p,(unit-p).max(0)),
+    }
 }
 
 /// True when the point is inside `rect`.
@@ -577,4 +636,18 @@ pub(super) fn draw_text_ttf_alpha_clipped(
         }
     }
     x + round_i32(adv)
+}
+
+/// Optical alterations are independent of the existing Blur toggle.
+pub(super) fn glass_backdrop(buf:&mut[u32],bw:usize,bh:usize,r:(i32,i32,i32,i32),
+    radius:i32,blur:i32,iters:i32,glass:dunit_style::shell::GlassMaterial,a:&mut Vec<u32>,b:&mut Vec<u32>) {
+    let m=crate::liquid_glass::Material::from_style(glass);
+    if !crate::liquid_glass::refract(buf,bw,bh,r,radius,m,blur,iters,a,b){
+        blur_rounded_region(buf,bw,bh,r.0,r.1,r.2,r.3,blur,iters,radius,a,b);
+    }
+}
+pub(super) fn glass_specular(buf:&mut[u32],bw:usize,bh:usize,r:(i32,i32,i32,i32),
+    radius:i32,glass:dunit_style::shell::GlassMaterial){
+    crate::liquid_glass::glint(buf,bw,bh,r,radius,
+        crate::liquid_glass::Material::from_style(glass));
 }

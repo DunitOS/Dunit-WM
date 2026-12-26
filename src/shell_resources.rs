@@ -113,6 +113,7 @@ impl Shell {
             panels,
             insets,
             popup: None,
+            popup_selection: None,
             stats: libdunit::SystemStats::default(),
             sampled_at: u64::MAX,
             app_indices,

@@ -19,7 +19,7 @@ fn intrinsic(
         Kind::SystemMonitor => c.size.max(skin.component_monitor_width),
         Kind::Tray => c.size.max(skin.component_tray_width),
         Kind::Title => c.size.max(skin.component_title_width),
-        Kind::Launcher | Kind::Button | Kind::Indicator | Kind::QuickSettings => {
+        Kind::Launcher | Kind::Commands | Kind::Button | Kind::Indicator | Kind::QuickSettings => {
             let label = if !c.label.is_empty() {
                 c.label.as_str()
             } else if c.kind == Kind::Launcher {

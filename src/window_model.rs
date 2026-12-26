@@ -132,7 +132,7 @@ pub(super) fn begin_window_move(
         win.cy = y - grip_y + win.title_h;
     }
     let outer = win.outer();
-    Capture::Move { window, offset: (x - outer.0, y - outer.1) }
+    Capture::Move { window, offset: (x - outer.0, y - outer.1), press:point }
 }
 
 pub(super) fn advance_window_capture(
@@ -174,12 +174,10 @@ pub(super) fn window_minimum(
     policy: &settings::policy::PolicyConfig, apps: &Applications,
 ) -> (i32, i32) {
     let app = win_app_id(apps, win.app).unwrap_or("");
-    let resolved = policy.for_app(app);
-    (resolved.min_width.unwrap_or(skin.window_min_width).max(skin.window_min_width),
-     resolved.min_height.unwrap_or(skin.window_min_height).max(skin.window_min_height))
+    policy.minimum_for_app(app,skin.window_min_width,skin.window_min_height)
 }
 
-fn request_window_geometry(
+pub(super) fn request_window_geometry(
     server: &mut Server, clients: &mut [ClientState], win: &mut Win,
     geometry: (i32, i32, i32, i32),
 ) {

@@ -38,6 +38,7 @@ pub(super) struct Context<'a> {
     pub workspace_layer: &'a mut desktop_motion::Layer,
     pub widgets_enabled: bool,
     pub desk_widgets: &'a [DeskWidget],
+    pub desktop_widgets: &'a desktop_widgets_v2::DesktopWidgets,
     pub desktop_widget_stats: libdunit::SystemStats,
     pub desktop_widget_stats_valid: bool,
     pub mx: i32,
@@ -56,6 +57,7 @@ pub(super) struct Context<'a> {
     pub menu_view: shell_motion::Visual,
     pub switcher: &'a Switcher,
     pub quicksettings_enabled: bool,
+    pub quicksettings_tiles: bool,
     pub qs_open: bool,
     pub qs_edge: Edge,
     pub qs_applet: (i32, i32, i32, i32),
@@ -224,6 +226,7 @@ pub(super) fn paint(c: Context<'_>) {
         workspace_layer,
         widgets_enabled,
         desk_widgets,
+        desktop_widgets,
         desktop_widget_stats,
         desktop_widget_stats_valid,
         mx,
@@ -242,6 +245,7 @@ pub(super) fn paint(c: Context<'_>) {
         menu_view,
         switcher,
         quicksettings_enabled,
+        quicksettings_tiles,
         qs_open,
         qs_edge,
         qs_applet,
@@ -278,8 +282,11 @@ pub(super) fn paint(c: Context<'_>) {
             * w.opacity as u32
             / 255) as i32
     };
+    let glass=skin.glass_material();
+    let refractive=shell.refractive() || (widgets_enabled && desktop_widgets.refractive(&skin));
+    // Fresh complete underlay for padded optical sampling.
     let mut opaque_cover: Option<(usize, i32, i32, i32, i32)> = None;
-    if !workspace_transform {
+    if !workspace_transform && !refractive {
         for (pos, &wi) in z.iter().enumerate().rev() {
             let w = &wins[wi];
             if !w.alive
@@ -295,7 +302,8 @@ pub(super) fn paint(c: Context<'_>) {
             if want == 0 || want * 4 > w.buf_size || win_alpha(w) != 255 {
                 continue;
             }
-            let (visual, _, _) = effects.visual(w, animation_now, &theme, &fx);
+            let (visual, _, shape) = effects.visual(w, animation_now, &theme, &fx);
+            if shape.round_window_content && shape.corner_radius > 0 { continue; }
             let (ox, oy, ow, oh) = clip_to_screen(visual.cx, visual.cy, visual.sw, visual.sh, bw, bh);
             if ow > 0 && oh > 0 {
                 opaque_cover = Some((pos, ox as i32, oy as i32, ow as i32, oh as i32));
@@ -306,6 +314,7 @@ pub(super) fn paint(c: Context<'_>) {
 
     let mut blur_target: Option<(usize, (usize, usize, usize, usize), u64, bool)> = None;
     if !workspace_transform
+        && !refractive
         && !effects.animating(animation_now)
         && !desktop_tracks.animating(animation_now)
         && ws_fade == 255
@@ -326,6 +335,7 @@ pub(super) fn paint(c: Context<'_>) {
                 continue;
             }
             let (visual, _, visual_fx) = effects.visual(w, animation_now, &theme, &fx);
+            if visual_fx.round_window_content && visual_fx.corner_radius > 0 { break; }
             if !visual_fx.blur || visual_fx.blur_radius <= 0 || visual_fx.blur_iters <= 0 {
                 break;
             }
@@ -385,6 +395,7 @@ pub(super) fn paint(c: Context<'_>) {
             ] {
                 sig = fnv_mix(sig, v);
             }
+            if widgets_enabled {sig=fnv_mix(sig,desktop_widgets.revision());}
             if widgets_enabled && !desk_widgets.is_empty() {
                 let secs = if desktop_widget_stats_valid && desktop_widget_stats.uptime_hz > 0 {
                     desktop_widget_stats.uptime_ticks / desktop_widget_stats.uptime_hz
@@ -561,21 +572,8 @@ pub(super) fn paint(c: Context<'_>) {
                         continue;
                     }
                 }
-                if fx.blur {
-                    blur_region(
-                        &mut back,
-                        bw,
-                        bh,
-                        cx,
-                        cy,
-                        card_w,
-                        card_h,
-                        fx.blur_radius,
-                        fx.blur_iters,
-                        &mut blur_a,
-                        &mut blur_b,
-                    );
-                }
+                glass_backdrop(&mut back,bw,bh,(cx,cy,card_w,card_h),fx.widget_radius(),
+                    if fx.blur{fx.blur_radius}else{0},fx.blur_iters,glass,&mut blur_a,&mut blur_b);
                 fill_rrect_grad(
                     &mut back,
                     bw,
@@ -584,12 +582,14 @@ pub(super) fn paint(c: Context<'_>) {
                     cy,
                     card_w,
                     card_h,
-                    fx.corner_radius,
+                    fx.widget_radius(),
                     RR_ALL,
                     shade(theme.menu, skin.widget_gradient_top),
                     shade(theme.menu, skin.widget_gradient_bottom),
                     fx.menu_alpha,
                 );
+                glass_edge(&mut back,bw,bh,(cx,cy,card_w,card_h),fx.widget_radius(),fx.glass_edge_alpha);
+                glass_specular(&mut back,bw,bh,(cx,cy,card_w,card_h),fx.widget_radius(),glass);
                 let secs = if whave && wst.uptime_hz > 0 {
                     wst.uptime_ticks / wst.uptime_hz
                 } else {
@@ -691,6 +691,10 @@ pub(super) fn paint(c: Context<'_>) {
                 }
             }
         }
+    }
+
+    if widgets_enabled {
+        desktop_widgets.paint(&mut back,bw,bh,&theme,&fx,&skin,font,&mut blur_a,&mut blur_b);
     }
 
     // Paint windows bottom to top with window and workspace opacity.
@@ -830,25 +834,9 @@ pub(super) fn paint(c: Context<'_>) {
         let full_h = menu_entries.len() as i32 * menu_ly.menu_item_h;
         let reveal_h = full_h * mprog / 255; // grow the card downward
         if reveal_h > 0 {
-            if fx.blur || menu_view.blur > 0 {
-                blur_region(
-                    &mut back,
-                    bw,
-                    bh,
-                    mx0,
-                    my0,
-                    mw0,
-                    reveal_h,
-                    if menu_view.blur > 0 {
-                        menu_view.blur
-                    } else {
-                        fx.blur_radius
-                    },
-                    fx.blur_iters,
-                    &mut blur_a,
-                    &mut blur_b,
-                );
-            }
+            glass_backdrop(&mut back,bw,bh,(mx0,my0,mw0,reveal_h),menu_view.radius.unwrap_or(fx.menu_radius()),
+                if menu_view.blur>0 {menu_view.blur}else if fx.blur{fx.blur_radius}else{0},
+                fx.blur_iters,glass,&mut blur_a,&mut blur_b);
             if menu_view.shadow > 0 {
                 draw_soft_shadow(
                     &skin,
@@ -859,7 +847,7 @@ pub(super) fn paint(c: Context<'_>) {
                     my0,
                     mw0,
                     reveal_h,
-                    menu_view.radius.unwrap_or(fx.corner_radius),
+                    menu_view.radius.unwrap_or(fx.menu_radius()),
                     menu_view.shadow,
                     fx.shadow_alpha,
                 );
@@ -872,13 +860,15 @@ pub(super) fn paint(c: Context<'_>) {
                 my0,
                 mw0,
                 reveal_h,
-                menu_view.radius.unwrap_or(fx.corner_radius),
+                menu_view.radius.unwrap_or(fx.menu_radius()),
                 RR_ALL,
                 shade(theme.menu, skin.overlay_gradient_top),
                 theme.menu,
                 fx.menu_alpha,
             );
         }
+        glass_edge(&mut back,bw,bh,(mx0,my0,mw0,reveal_h),menu_view.radius.unwrap_or(fx.menu_radius()),fx.glass_edge_alpha);
+        glass_specular(&mut back,bw,bh,(mx0,my0,mw0,reveal_h),menu_view.radius.unwrap_or(fx.menu_radius()),glass);
         for i in 0..menu_entries.len() {
             let ri = menu_entries[i];
             let (ix, iy, iw, ih) = menu_item_rect(&menu_ly, menu_org, i as i32);
@@ -922,7 +912,7 @@ pub(super) fn paint(c: Context<'_>) {
                 );
                 text_x = ix + skin.menu_icon_inset + isz + skin.menu_icon_inset;
             }
-            let label = apps.apps.get(ri).map(|a| a.label.as_str()).unwrap_or("");
+            let label = apps.apps.get(ri).map(|a| if ly.menu_full_names { a.name.as_str() } else { a.label.as_str() }).unwrap_or("");
             draw_shell_text(
                 &mut back,
                 bw,
@@ -953,6 +943,10 @@ pub(super) fn paint(c: Context<'_>) {
         let panh = tile + label_h + 2 * pad;
         let px0 = (bw as i32 - panw) / 2;
         let py0 = (bh as i32 - panh) / 2;
+        if glass.enabled(){
+            glass_backdrop(&mut back,bw,bh,(px0,py0,panw,panh),skin.switcher_radius,
+                if fx.blur{fx.blur_radius}else{0},fx.blur_iters,glass,&mut blur_a,&mut blur_b);
+        }
         draw_soft_shadow(
             &skin,
             &mut back,
@@ -978,6 +972,7 @@ pub(super) fn paint(c: Context<'_>) {
             RR_ALL,
             ((skin.switcher_alpha as u32) << 24) | (theme.menu & 0x00FF_FFFF),
         );
+        glass_specular(&mut back,bw,bh,(px0,py0,panw,panh),skin.switcher_radius,glass);
         for (k, &wi) in switcher.order.iter().enumerate() {
             let tx = px0 + pad + k as i32 * (tile + gap);
             let ty = py0 + pad;
@@ -1049,23 +1044,10 @@ pub(super) fn paint(c: Context<'_>) {
 
     // Quick-settings flyout.
     if quicksettings_enabled && qs_open {
-        let flyout = qs_flyout_rect(&ly, &skin, qs_edge, qs_applet, 2);
+        let flyout = qs_flyout_rect(&ly, &skin, qs_edge, qs_applet, quicksettings_tiles, bw, bh);
         let (fx0, fy0, fw0, fh0) = flyout;
-        if fx.blur {
-            blur_region(
-                &mut back,
-                bw,
-                bh,
-                fx0,
-                fy0,
-                fw0,
-                fh0,
-                fx.blur_radius,
-                fx.blur_iters,
-                &mut blur_a,
-                &mut blur_b,
-            );
-        }
+        glass_backdrop(&mut back,bw,bh,flyout,fx.menu_radius(),
+            if fx.blur{fx.blur_radius}else{0},fx.blur_iters,glass,&mut blur_a,&mut blur_b);
         draw_soft_shadow(
             &skin,
             &mut back,
@@ -1075,7 +1057,7 @@ pub(super) fn paint(c: Context<'_>) {
             fy0,
             fw0,
             fh0,
-            skin.qs_radius,
+            if fx.menu_corner_radius < 0 { skin.qs_radius } else { fx.menu_radius() },
             skin.qs_shadow,
             skin.qs_shadow_alpha,
         );
@@ -1087,16 +1069,72 @@ pub(super) fn paint(c: Context<'_>) {
             fy0,
             fw0,
             fh0,
-            fx.corner_radius,
+            fx.menu_radius(),
             RR_ALL,
             shade(theme.menu, skin.overlay_gradient_top),
             theme.menu,
             fx.menu_alpha,
         );
+        glass_edge(&mut back,bw,bh,flyout,fx.menu_radius(),fx.glass_edge_alpha);
+        glass_specular(&mut back,bw,bh,flyout,fx.menu_radius(),glass);
+        let tile_glass=dunit_style::shell::GlassMaterial{
+            refraction:glass.refraction.min(6),edge_width:glass.edge_width.min(11),highlight:glass.highlight.min(140),preset:glass.preset,
+        };
+        if quicksettings_tiles {
+            draw_shell_text(&mut back,bw,bh,font,fx0+skin.qs_padding+3,fy0+skin.qs_padding,ly.panel_font_px,
+                theme.panel_text|0xff000000,b"Control Center");
+        }
+        if quicksettings_tiles {
+            let r=qs_row_rect(&ly,&skin,flyout,2,true);
+            let hot=in_rect(r,mx,my);
+            glass_backdrop(&mut back,bw,bh,r,fx.menu_radius(),0,0,tile_glass,&mut blur_a,&mut blur_b);
+            fill_rrect(&mut back,bw,bh,r.0,r.1,r.2,r.3,fx.menu_radius(),RR_ALL,
+                ((if hot {110} else {72})<<24)|(theme.taskbtn&0xffffff));
+            glass_edge(&mut back,bw,bh,r,fx.menu_radius(),fx.glass_edge_alpha);
+            glass_specular(&mut back,bw,bh,r,fx.menu_radius(),tile_glass);
+            let pad=skin.qs_label_inset.min(r.2/4);
+            let fg=theme.panel_text|0xff000000;
+            if desktop_widget_stats_valid {
+                let percent=desktop_widget_stats.memory_used_percent().min(100);
+                let label=alloc::format!("Memory   {}%",percent);
+                draw_shell_text(&mut back,bw,bh,font,r.0+pad,r.1+4,ly.panel_font_px,fg,label.as_bytes());
+                let track=(r.2-2*pad).max(0);
+                let hh=(r.3/10).clamp(2,7);
+                let y=r.1+r.3-2*hh-3;
+                fill_rrect(&mut back,bw,bh,r.0+pad,y,track,hh,hh/2,RR_ALL,0x55ffffff);
+                fill_rrect(&mut back,bw,bh,r.0+pad,y,(track as u64*u64::from(percent)/100) as i32,hh,hh/2,RR_ALL,
+                    theme.launcher|0xff000000);
+            } else {
+                draw_shell_text(&mut back,bw,bh,font,r.0+pad,r.1+4,ly.panel_font_px,fg,b"System Monitor");
+            }
+            if apps.apps.iter().any(|a|a.id=="gui_settings") {
+                let r=qs_row_rect(&ly,&skin,flyout,3,true);
+                let hot=in_rect(r,mx,my);
+                glass_backdrop(&mut back,bw,bh,r,fx.menu_radius(),0,0,tile_glass,&mut blur_a,&mut blur_b);
+                fill_rrect(&mut back,bw,bh,r.0,r.1,r.2,r.3,fx.menu_radius(),RR_ALL,
+                    ((if hot {138} else {94})<<24)|(theme.taskbtn_focused&0xffffff));
+                glass_edge(&mut back,bw,bh,r,fx.menu_radius(),fx.glass_edge_alpha);
+                glass_specular(&mut back,bw,bh,r,fx.menu_radius(),tile_glass);
+                draw_shell_text(&mut back,bw,bh,font,r.0+pad,r.1+(r.3-ly.panel_font_px)/2,ly.panel_font_px,fg,b"System Settings");
+            }
+        }
         let rows = [("Blur", fx.blur), ("Widgets", widgets_enabled)];
         for (i, (lbl, on)) in rows.iter().enumerate() {
-            let (rx, ry, rw, rh) = qs_row_rect(&ly, &skin, flyout, i as i32);
+            let (rx, ry, rw, rh) = qs_row_rect(&ly, &skin, flyout, i as i32, quicksettings_tiles);
             let hover = mx >= rx && mx < rx + rw && my >= ry && my < ry + rh;
+            if quicksettings_tiles {
+                let tint=if *on {theme.launcher} else {theme.taskbtn};
+                glass_backdrop(&mut back,bw,bh,(rx,ry,rw,rh),fx.menu_radius(),0,0,tile_glass,&mut blur_a,&mut blur_b);
+                fill_rrect(&mut back,bw,bh,rx,ry,rw,rh,fx.menu_radius(),RR_ALL,
+                    ((if hover {152} else {86})<<24)|(tint&0xffffff));
+                glass_edge(&mut back,bw,bh,(rx,ry,rw,rh),fx.menu_radius(),fx.glass_edge_alpha);
+                glass_specular(&mut back,bw,bh,(rx,ry,rw,rh),fx.menu_radius(),tile_glass);
+                draw_shell_text(&mut back,bw,bh,font,rx+skin.qs_label_inset,ry+rh/2-ly.panel_font_px,
+                    ly.panel_font_px,theme.panel_text|0xff000000,lbl.as_bytes());
+                draw_shell_text(&mut back,bw,bh,font,rx+skin.qs_label_inset,ry+rh/2+2,
+                    (ly.panel_font_px-2).max(8),theme.panel_text|0xff000000,if *on { b"On" } else { b"Off" });
+                continue;
+            }
             if hover {
                 fill_rrect(
                     &mut back,
@@ -1185,7 +1223,7 @@ pub(super) fn paint(c: Context<'_>) {
             );
             let (cx, cy, cardw, cardh) = view.rect;
             let radius = view.radius.unwrap_or(skin.notification_radius);
-            if view.blur > 0 {
+            if view.blur > 0 || glass.refraction>0 {
                 let need = (cardw.max(0) as usize)
                     .saturating_mul(cardh.max(0) as usize)
                     .min(bw * bh);
@@ -1193,19 +1231,7 @@ pub(super) fn paint(c: Context<'_>) {
                     blur_a.resize(need, 0);
                     blur_b.resize(need, 0);
                 }
-                blur_region(
-                    &mut back,
-                    bw,
-                    bh,
-                    cx,
-                    cy,
-                    cardw,
-                    cardh,
-                    view.blur,
-                    1,
-                    &mut blur_a,
-                    &mut blur_b,
-                );
+                glass_backdrop(&mut back,bw,bh,(cx,cy,cardw,cardh),radius,view.blur,1,glass,&mut blur_a,&mut blur_b);
             }
             draw_soft_shadow(
                 &skin,
@@ -1238,6 +1264,7 @@ pub(super) fn paint(c: Context<'_>) {
                 theme.menu,
                 fx.menu_alpha * view.opacity as i32 / 255,
             );
+            glass_specular(&mut back,bw,bh,(cx,cy,cardw,cardh),radius,glass);
             // Accent bar on the leading edge marks it as a toast.
             fill_rrect(
                 &mut back,

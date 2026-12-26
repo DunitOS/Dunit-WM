@@ -59,11 +59,7 @@ impl Scalar {
     }
 }
 fn geometry_property(property: &lua_policy::Property) -> bool {
-    use lua_policy::Property::*;
-    matches!(
-        property,
-        X | Y | Width | Height | Scale | TranslationX | TranslationY
-    )
+    property.commits_geometry()
 }
 fn valid_endpoints(property: &lua_policy::Property, from: i64, to: i64) -> bool {
     use lua_policy::Property::*;
@@ -196,9 +192,10 @@ impl Effects {
     pub fn input_geometry(&self, w: &Win, now: u64) -> Win {
         self.geometry(w, now)
     }
-    pub fn cancel_geometry(&mut self, pid: u32) {
-        self.alpha
-            .retain(|s| s.pid != pid || !geometry_property(&s.property));
+    pub fn cancel_geometry(&mut self, pid: u32) -> bool {
+        let before=self.alpha.len();
+        self.alpha.retain(|s|s.pid!=pid||!geometry_property(&s.property));
+        self.alpha.len()!=before
     }
     pub fn take_geometry_commits(&mut self, wins: &[Win], now: u64) -> Vec<GeometryCommit> {
         let mut commits = Vec::new();

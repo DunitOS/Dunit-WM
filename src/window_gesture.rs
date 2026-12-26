@@ -30,6 +30,7 @@ pub enum Capture {
     Move {
         window: usize,
         offset: Point,
+        press: Point,
     },
     Resize {
         window: usize,
@@ -55,6 +56,18 @@ impl Capture {
                 *window -= 1;
             }
         }
+    }
+    /// Classify a completed WM-owned titlebar drag, not a global touch or
+    /// pointer gesture. Small/ambiguous diagonal movement and resize are not
+    /// gestures. Absolute pointer distance is bounded in i64 before math.
+    pub fn gesture(self,release:Point)->Option<u32>{
+        let Self::Move{press,..}=self else{return None};
+        let dx=i64::from(release.0)-i64::from(press.0);
+        let dy=i64::from(release.1)-i64::from(press.1);
+        let (ax,ay)=(dx.abs(),dy.abs());
+        if ax>=48&&ax*2>=ay*3 {Some(if dx<0{1}else{2})}
+        else if ay>=48&&ay*2>=ax*3 {Some(if dy<0{3}else{4})}
+        else{None}
     }
     pub fn geometry(self, current: Rect, point: Point, bounds: Rect, minimum: Point) -> Rect {
         let (bx, by, bw, bh) = bounds;
@@ -170,7 +183,7 @@ mod tests {
     fn small_displays_and_oversized_move_keep_a_reachable_title_bar() {
         let capture = Capture::Move {
             window: 0,
-            offset: (5, 5),
+            offset: (5, 5),press:(100,100),
         };
         assert_eq!(
             capture.geometry((0, 0, 1000, 800), (-100, -100), (30, 20, 100, 80), (80, 60)),
@@ -189,10 +202,21 @@ mod tests {
         );
     }
     #[test]
+    fn only_dominant_completed_title_drags_are_gestures(){
+        let m=Capture::Move{window:0,offset:(2,3),press:(100,100)};
+        assert_eq!(m.gesture((52,100)),Some(1));
+        assert_eq!(m.gesture((148,100)),Some(2));
+        assert_eq!(m.gesture((105,0)),Some(3));
+        assert_eq!(m.gesture((90,160)),Some(4));
+        for point in [(100,100),(147,100),(160,160),(20,30)]{assert_eq!(m.gesture(point),None);}
+        assert_eq!(Capture::Resize{window:0,origin:(0,0,100,100),pointer:(99,99),
+            edges:resize_edges((0,0,100,100),(99,99),8).unwrap()}.gesture((200,99)),None);
+    }
+    #[test]
     fn removal_cancels_its_capture_and_repairs_indices_above_it() {
         let mut capture = Some(Capture::Move {
             window: 3,
-            offset: (1, 2),
+            offset: (1, 2),press:(0,0),
         });
         Capture::remove_window(&mut capture, 1);
         assert_eq!(capture.unwrap().window(), 2);

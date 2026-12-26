@@ -18,3 +18,30 @@ The DunitOS SDK, GUI protocol, shared configuration crate, system applications, 
 ## Source history
 
 The Git history of `userspace/system_apps/gui_server` was extracted from DunitOS. Original source authorship and the current source tree are retained. The source remains under the project's MIT licensing; upstream components retain their own notices and licenses.
+
+### Surface geometry and native action menus
+
+The frame radius comes from the existing `[effects] corner_radius` token.
+`round_window_content = true` applies it to the whole frame, including the
+client surface, scaled windows, backdrop blur and pointer hit testing. It is
+off by default; old themes keep their square-bottomed clients. Independent
+`menu_corner_radius` and `widget_corner_radius` accept `0..64` pixels or
+`-1` to inherit. The existing per-panel DSS `corner-radius` works independently
+on a shelf, dock or menu bar. `glass_edge_alpha = 0..255` adjusts a thin inside
+highlight; zero is the default. Blur samples only the layers underneath and
+stays inside the surface mask. It does not expose a refractive shader.
+
+A `commands` component opens a native menu with validated window-manager
+actions. Example: `items = ["Minimize|minimize", "Workspace 2|workspace:2"]`.
+It is configured inside `[components.ID]` alongside its `label` and
+`kind = "commands"`, then referenced in a panel's `children`. Use Up/Down,
+Enter, Escape or the pointer. App launches resolve the configured ID and use
+its installed registry icon, not synthetic logos. These are shell actions,
+not an application-exported menubar protocol.
+
+`[layout] menu_full_names = true` opts into full app names in the launcher.
+`[quicksettings] tiles = true` presents the native blur/widgets switches as
+two tiles, plus live memory status and a shortcut to the installed Settings app.
+The memory row opens System Monitor if available. Both switch presentations call
+the same handlers. The popup is clamped
+to its output, including when anchored near the right screen edge.

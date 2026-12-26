@@ -3,6 +3,9 @@ extern crate alloc;
 
 use alloc::{string::String, vec::Vec};
 
+#[path="lua_windows.rs"]
+pub mod windows;
+
 const MAX_OUTPUT: usize = 16 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
 const MAX_WINDOWS: usize = 64;
@@ -11,7 +14,7 @@ const MAX_DURATION_MS: u32 = 2000;
 /// Records a submitted topology before attempting runner startup. Failures do
 /// not clear it: only a changed input or explicit settings reload retries.
 pub struct Requests {
-    snapshot: Option<(Vec<u32>, u32, u32, usize)>,
+    snapshot: Option<(Vec<u32>, u32, u32, usize, Vec<(u32,u32)>)>,
 }
 
 impl Requests {
@@ -21,19 +24,26 @@ impl Requests {
     pub fn reset(&mut self) {
         self.snapshot = None;
     }
+    #[cfg(test)]
     pub fn begin(&mut self, ids: &[u32], width: u32, height: u32, workspace: usize) -> bool {
-        if self.snapshot.as_ref().is_some_and(|(old, w, h, ws)| {
-            old.as_slice() == ids && *w == width && *h == height && *ws == workspace
+        self.begin_context(ids,width,height,workspace,&[])
+    }
+    pub fn begin_context(&mut self, ids: &[u32], width:u32,height:u32,workspace:usize,minima:&[(u32,u32)])->bool{
+        if self.snapshot.as_ref().is_some_and(|(old, w, h, ws, m)| {
+            old.as_slice() == ids && *w == width && *h == height && *ws == workspace && m.as_slice()==minima
         }) {
             return false;
         }
-        self.snapshot = Some((ids.to_vec(), width, height, workspace));
+        self.snapshot = Some((ids.to_vec(), width, height, workspace,minima.to_vec()));
         true
+    }
+    pub fn owns_failure(&self,pid:u32,ws:usize)->bool{
+        self.snapshot.as_ref().is_some_and(|(ids,_,_,req,_)|ws==*req&&ids.contains(&pid))
     }
     pub fn ids(&self) -> &[u32] {
         self.snapshot
             .as_ref()
-            .map_or(&[], |(ids, _, _, _)| ids.as_slice())
+            .map_or(&[], |(ids, _, _, _, _)| ids.as_slice())
     }
 }
 
@@ -52,6 +62,11 @@ pub struct Policy {
     pub ease_out: bool,
 }
 
+fn validate_minima(rects:&[Rect],minima:&[(u32,u32)])->Result<(),&'static str>{
+    if rects.len()!=minima.len()||!rects.iter().zip(minima).all(|(r,&(w,h))|i64::from(r.w)>=i64::from(w)&&i64::from(r.h)>=i64::from(h)){
+        return Err("cell smaller than window minimum");
+    }Ok(())
+}
 fn number<T: core::str::FromStr>(word: Option<&str>) -> Result<T, &'static str> {
     word.ok_or("missing field")?
         .parse()
@@ -167,7 +182,9 @@ impl Event {
                 | "widget_update"
                 | "widget_click"
                 | "theme_change"
-        ) && self.window_id <= i32::MAX as u32
+                | "keybind"
+                | "gesture"
+        ) && (self.name!="gesture"||(self.window_id!=0&&(1..=4).contains(&self.target))) && self.window_id <= i32::MAX as u32
             && self.target <= i32::MAX as u32
     }
 }
@@ -194,6 +211,16 @@ pub enum Property {
     CornerRadius,
     Color,
 }
+impl Property {
+    pub fn commits_geometry(&self)->bool {
+        matches!(self,Self::X|Self::Y|Self::Width|Self::Height|Self::Scale|Self::TranslationX|Self::TranslationY)
+    }
+}
+/// Reject an explicit geometry request alongside a competing geometry track
+/// for the same live target. Other-window and paint-only tracks are allowed.
+pub fn geometry_animation_conflicts(pid:u32,actions:&[Animation])->bool {
+    pid!=0&&actions.iter().any(|a|a.window_id==pid&&a.property.as_ref().is_some_and(|p|p.commits_geometry()))
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Animation {
     pub window_id: u32,
@@ -218,7 +245,8 @@ fn widget_record(line: &str) -> Result<WidgetUpdate, &'static str> {
     }
     let target = number::<u32>(fields.next())?;
     let color = number::<i64>(fields.next())?;
-    if !(1..=512).contains(&target) || !(-1..=u32::MAX as i64).contains(&color) {
+    if !((1..=512).contains(&target)||(1152..=1663).contains(&target))
+        || !(-1..=u32::MAX as i64).contains(&color) {
         return Err("invalid widget target or color");
     }
     let hex = fields.next().ok_or("missing widget text")?;
@@ -258,7 +286,7 @@ fn widget_record(line: &str) -> Result<WidgetUpdate, &'static str> {
 }
 
 fn event_bit(name:&str)->u32{
-    ["window_open","window_close","window_focus","window_minimize","window_restore","workspace_change","panel_click","reload","window_maximize","panel_hover","launcher_open","launcher_close","widget_update","widget_click","theme_change"].iter().position(|&event|event==name).map_or(0,|i|1<<i)
+    ["window_open","window_close","window_focus","window_minimize","window_restore","workspace_change","panel_click","reload","window_maximize","panel_hover","launcher_open","launcher_close","widget_update","widget_click","theme_change","keybind","gesture"].iter().position(|&event|event==name).map_or(0,|i|1<<i)
 }
 struct EventResponse {
     animations: Vec<Animation>,
@@ -274,15 +302,18 @@ fn valid_command(action: &str) -> bool {
     if action.is_empty() || action.len() > 128 {
         return false;
     }
+    if action.starts_with("window:"){return windows::decode(action).is_some();}
     match action {
-        "launcher" | "close" | "maximize" | "minimize" | "retile" => true,
+        "launcher" | "close" | "maximize" | "minimize" | "retile" | "toggle-floating" |
+        "focus:next" | "focus:prev" | "workspace:next" | "workspace:prev" |
+        "move-workspace:next" | "move-workspace:prev" => true,
         _ => {
             action.strip_prefix("launch:").is_some_and(|id| {
                 !id.is_empty()
                     && id
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            }) || action.strip_prefix("workspace:").is_some_and(|number| {
+            }) || action.strip_prefix("workspace:").or_else(||action.strip_prefix("move-workspace:")).is_some_and(|number| {
                 !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
             })
         }
@@ -407,7 +438,7 @@ fn parse_event_response(output: &[u8], event: Event) -> Result<EventResponse, &'
             Some(line) if line.starts_with("SUBSCRIPTIONS ")=>{
                 if subscriptions.is_some(){return Err("duplicate subscriptions");}
                 let value=line[14..].parse::<u32>().map_err(|_|"invalid subscriptions")?;
-                if value>=1<<15{return Err("invalid subscriptions");}subscriptions=Some(value);
+                if value>=1<<17{return Err("invalid subscriptions");}subscriptions=Some(value);
             }
             Some(line) if line.starts_with("WIDGET ") => {
                 if widgets.len() >= 16 {
@@ -453,7 +484,7 @@ fn enqueue(pending: &mut Vec<Event>, event: Event) -> Result<(), &'static str> {
             *old = event;
             return Ok(());
         }
-    } else if pending.last().is_some_and(|old| *old == event) {
+    } else if event.name!="keybind" && event.name!="gesture" && pending.last().is_some_and(|old| *old == event) {
         return Ok(());
     }
     if pending.len() >= 32 {
@@ -528,16 +559,19 @@ mod runtime {
             Self { child: None }
         }
 
-        pub fn start(
-            &mut self,
-            config: &settings::Scripts,
-            width: u32,
-            height: u32,
-            count: usize,
-        ) -> Result<(), &'static str> {
-            self.start_request(config, config.layout.as_str(), width, height, count, &[])
+        /// The runner receives minimum outer dimensions in the same documented
+        /// order as count; no PID, handle or compositor access crosses this boundary.
+        pub fn start_context(&mut self,config:&settings::Scripts,width:u32,height:u32,
+            workspace:usize,minima:&[(u32,u32)])->Result<(),&'static str>{
+            use core::fmt::Write;
+            let mut env=alloc::format!("DWM_LUA_LAYOUT_CONTEXT={}",workspace+1);
+            if minima.len()>MAX_WINDOWS || workspace>=9{return Err("invalid layout context");}
+            for &(w,h) in minima {
+                if w==0||h==0||w>MAX_DIMENSION||h>MAX_DIMENSION{return Err("invalid window minimum");}
+                write!(&mut env,",{w},{h}").map_err(|_|"layout context encoding")?;
+            }
+            self.start_request(config,config.layout.as_str(),width,height,minima.len(),&[&env])
         }
-
         fn start_request(
             &mut self,
             config: &settings::Scripts,
@@ -681,7 +715,7 @@ mod runtime {
 
     pub enum EventPoll {
         Pending,
-        Ready(Vec<Animation>, Vec<String>, Vec<WidgetUpdate>),
+        Ready(Vec<Animation>,Vec<String>,Vec<WidgetUpdate>,Vec<windows::Grant>),
         Failed(&'static str),
     }
     /// Bounded FIFO; repeated pending events with the same kind/window coalesce.
@@ -693,7 +727,9 @@ mod runtime {
         subscriptions:Option<u32>,
         component_ids:Vec<String>,
         component_panels:Vec<u32>,
+        desktop_widget_ids:Vec<(u32,String)>,
         app_ids:Vec<String>,
+        binding_ids:Vec<String>,next_token:u32,grants:Vec<windows::Grant>,
     }
     impl EventEngine {
         pub const fn new() -> Self {
@@ -702,15 +738,21 @@ mod runtime {
                 active: None,
                 pending: Vec::new(),
                 subscriptions:None,
-                component_ids:Vec::new(),component_panels:Vec::new(),app_ids:Vec::new(),
+                binding_ids:Vec::new(),next_token:0,grants:Vec::new(),
+                component_ids:Vec::new(),component_panels:Vec::new(),desktop_widget_ids:Vec::new(),app_ids:Vec::new(),
             }
         }
-        pub fn set_context(&mut self,shell:&settings::shell::ShellConfig,apps:&settings::Applications){
+        pub fn set_context(&mut self,shell:&settings::shell::ShellConfig,apps:&settings::Applications,policy:&settings::policy::PolicyConfig){
+            self.binding_ids=policy.bindings.iter().map(|b|b.id.clone()).collect();
             self.component_ids=shell.components.iter().map(|c|c.id.clone()).collect();self.app_ids=apps.apps.iter().map(|a|a.id.clone()).collect();
             self.component_panels=alloc::vec![0;shell.components.len()];
             for(i,panel)in shell.panels.iter().enumerate(){let mut pending=panel.children.clone();while let Some(id)=pending.pop(){if let Some(index)=shell.components.iter().position(|c|c.id==id){self.component_panels[index]=1024+i as u32;pending.extend(shell.components[index].children.iter().cloned());}}}
         }
+        pub fn set_desktop_widget_context(&mut self, ids:Vec<(u32,String)>){
+            self.desktop_widget_ids=ids;
+        }
         pub fn cancel(&mut self) {
+            self.grants.clear();self.next_token=0;
             self.engine.cancel();
             self.active = None;
             self.pending.clear();
@@ -721,12 +763,13 @@ mod runtime {
         }
 
         fn fail(&mut self, reason: &'static str) -> EventPoll {
+            self.grants.clear();self.next_token=0;
             self.engine.cancel();
             self.active = None;
             self.subscriptions=None;
             EventPoll::Failed(reason)
         }
-        pub fn poll(&mut self, config: &settings::Scripts, path: &str) -> EventPoll {
+        pub fn poll(&mut self,config:&settings::Scripts,path:&str,snapshot:impl FnOnce(&mut u32,Event)->Result<windows::Snapshot,&'static str>)->EventPoll {
             if !config.enabled || path.is_empty() {
                 self.cancel();
                 return EventPoll::Pending;
@@ -763,8 +806,19 @@ mod runtime {
                 }
                 let event = self.pending.remove(0);
                 let ids=if event.window_id==0{&self.component_ids}else{&self.app_ids};
-                let identity=event.target.checked_sub(1).and_then(|i|ids.get(i as usize));
-                let input=if let Some(id)=identity{if event.window_id==0{let panel=self.component_panels.get(event.target as usize-1).copied().unwrap_or(0);if panel!=0{format!("EVENT {} {} {} {} {}\n",event.name,event.window_id,event.target,id,panel)}else{format!("EVENT {} {} {} {}\n",event.name,event.window_id,event.target,id)}}else{format!("EVENT {} {} {} {}\n",event.name,event.window_id,event.target,id)}}else{format!("EVENT {} {} {}\n",event.name,event.window_id,event.target)};
+                let identity=if event.window_id==0&&(1152..=1663).contains(&event.target){
+                    self.desktop_widget_ids.iter().find(|(target,_)|*target==event.target).map(|(_,id)|id)
+                }else{event.target.checked_sub(1).and_then(|i|ids.get(i as usize))};
+                let view=match snapshot(&mut self.next_token,event){Ok(view)=>view,Err(e)=>return self.fail(e)};
+                let mut input=view.input;self.grants=view.grants;
+                let identity=identity.filter(|id|!id.is_empty()&&(event.window_id==0||id.len()<=64));
+                let line=if event.name=="keybind"{
+                    let Some(id)=event.target.checked_sub(1).and_then(|i|self.binding_ids.get(i as usize))else{return self.fail("binding no longer exists")};
+                    format!("EVENT keybind 0 {} {}\n",event.target,id)
+                }else if event.name=="gesture"{
+                    format!("EVENT gesture {} {}\n",event.window_id,event.target)
+                }else if let Some(id)=identity{if event.window_id==0{let panel=self.component_panels.get(event.target as usize-1).copied().unwrap_or(0);if panel!=0{format!("EVENT {} {} {} {} {}\n",event.name,event.window_id,event.target,id,panel)}else{format!("EVENT {} {} {} {}\n",event.name,event.window_id,event.target,id)}}else{format!("EVENT {} {} {} {}\n",event.name,event.window_id,event.target,id)}}else{format!("EVENT {} {} {}\n",event.name,event.window_id,event.target)};
+                input.push_str(&line);
                 let child = self.engine.child.as_mut().unwrap();
                 if libdunit::pty_write(child.pty, input.as_bytes()) != input.len() as isize {
                     return self.fail("Lua event worker request write failed");
@@ -802,7 +856,7 @@ mod runtime {
                 return match parse_event_response(&output, event) {
                     Ok(response) => {
                         if let Some(mask)=response.subscriptions{self.subscriptions=Some(mask);self.pending.retain(|event|mask&event_bit(event.name)!=0);}
-                        EventPoll::Ready(response.animations, response.commands, response.widgets)
+                        EventPoll::Ready(response.animations,response.commands,response.widgets,core::mem::take(&mut self.grants))
                     }
                     Err(reason) => self.fail(reason),
                 };
@@ -826,6 +880,7 @@ mod runtime {
         events: EventEngine,
         config: settings::Scripts,
         layout_done: bool,
+        minima:Vec<(u32,u32)>,
         events_done: bool,
     }
     impl Preflight {
@@ -833,17 +888,18 @@ mod runtime {
             config: &settings::Scripts,
             width: u32,
             height: u32,
-            count: usize,
+            workspace:usize,minima:&[(u32,u32)],
         ) -> Result<Self, &'static str> {
             let mut probe = Self {
                 layout: Engine::new(),
                 events: EventEngine::new(),
                 config: *config,
                 layout_done: !config.enabled,
+                minima:minima.to_vec(),
                 events_done: !config.enabled || config.events.as_str().is_empty(),
             };
             if !probe.layout_done {
-                probe.layout.start(config, width, height, count)?;
+                probe.layout.start_context(config,width,height,workspace,minima)?;
             }
             if !probe.events_done {
                 probe.events.submit(Event {
@@ -854,11 +910,14 @@ mod runtime {
             }
             Ok(probe)
         }
-        pub fn poll(&mut self) -> PreflightPoll {
+        pub fn poll(&mut self,snapshot:impl FnOnce(&mut u32,Event)->Result<windows::Snapshot,&'static str>)->PreflightPoll {
             if !self.layout_done {
                 match self.layout.poll() {
                     Poll::Pending => (),
-                    Poll::Ready(_) => self.layout_done = true,
+                    Poll::Ready(layout)=>{
+                        if let Err(e)=validate_minima(&layout.rects,&self.minima){self.events.cancel();return PreflightPoll::Failed(e);}
+                        self.layout_done=true;
+                    }
                     Poll::Failed(reason) => {
                         self.events.cancel();
                         return PreflightPoll::Failed(reason);
@@ -866,9 +925,9 @@ mod runtime {
                 }
             }
             if !self.events_done {
-                match self.events.poll(&self.config, self.config.events.as_str()) {
+                match self.events.poll(&self.config,self.config.events.as_str(),snapshot) {
                     EventPoll::Pending => (),
-                    EventPoll::Ready(_, _, _) => {
+                    EventPoll::Ready(_, _, _, _) => {
                         self.events_done = true;
                         self.events.cancel();
                     }
@@ -901,11 +960,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preflight_must_reject_too_small_cells_before_commit(){
+        let r=[Rect{x:0,y:0,w:240,h:120}];
+        assert!(validate_minima(&r,&[(40,40)]).is_ok());
+        assert!(validate_minima(&r,&[(241,40)]).is_err());assert!(validate_minima(&r,&[(40,121)]).is_err());
+        assert!(validate_minima(&r,&[]).is_err());assert!(validate_minima(&[],&[]).is_ok());
+    }
+    #[test]
+    fn rejection_restores_only_requested_windows_and_workspace(){
+        let mut r=Requests::new();r.begin_context(&[5,7],800,600,0,&[(32,32),(32,32)]);
+        assert!(r.owns_failure(5,0));assert!(!r.owns_failure(5,1));assert!(!r.owns_failure(9,0));
+    }
+    #[test]
+    fn repeated_physical_presses_are_not_coalesced(){
+        let mut q=Vec::new();let key=Event{name:"keybind",window_id:0,target:17};
+        enqueue(&mut q,key).unwrap();enqueue(&mut q,key).unwrap();assert_eq!(q.len(),2);
+        assert_eq!(event_bit("keybind"),32768);
+        let swipe=Event{name:"gesture",window_id:12,target:2};
+        enqueue(&mut q,swipe).unwrap();enqueue(&mut q,swipe).unwrap();assert_eq!(q.len(),4);
+        assert!(swipe.valid());assert_eq!(event_bit("gesture"),65536);
+        assert!(!Event{target:5,..swipe}.valid());
+        assert!(!Event{window_id:0,..swipe}.valid());
+    }
+    #[test]
+    fn explicit_geometry_cannot_share_a_batch_with_a_geometry_animation(){
+        for property in [Property::X,Property::Y,Property::Width,Property::Height,Property::Scale,Property::TranslationX,Property::TranslationY,Property::Opacity,Property::Blur,Property::Shadow,Property::Color,Property::CornerRadius]{
+            let action=Animation{window_id:12,target:0,effect:Effect::Fade,duration_ms:100,property:Some(property.clone()),from:10,to:20,curve:[0;33]};
+            assert_eq!(geometry_animation_conflicts(12,&[action.clone()]),property.commits_geometry());
+            assert!(!geometry_animation_conflicts(13,&[action.clone()]));
+            assert!(!geometry_animation_conflicts(0,&[action]));
+        }
+        let snapshot=Animation{window_id:12,target:0,effect:Effect::Scale,duration_ms:100,property:None,from:0,to:0,curve:[0;33]};
+        assert!(!geometry_animation_conflicts(12,&[snapshot]));
+    }
+    #[test]
     fn subscription_mask_is_bounded_and_has_unambiguous_event_bits(){
         assert_eq!(event_bit("reload"),128);assert_eq!(event_bit("widget_update"),4096);assert_eq!(event_bit("unknown"),0);
         let event=Event{name:"reload",window_id:0,target:0};
         let response=parse_event_response(b"DWM_EVENT 2 reload 0 0\nSUBSCRIPTIONS 128\nEND\n",event).unwrap();assert_eq!(response.subscriptions,Some(128));
-        assert!(parse_event_response(b"DWM_EVENT 2 reload 0 0\nSUBSCRIPTIONS 32768\nEND\n",event).is_err());
+        assert_eq!(parse_event_response(b"DWM_EVENT 2 reload 0 0\nSUBSCRIPTIONS 65536\nEND\n",event).unwrap().subscriptions,Some(65536));
+        assert!(parse_event_response(b"DWM_EVENT 2 reload 0 0\nSUBSCRIPTIONS 131072\nEND\n",event).is_err());
         assert!(parse_event_response(b"DWM_EVENT 2 reload 0 0\nSUBSCRIPTIONS 1\nSUBSCRIPTIONS 2\nEND\n",event).is_err());
     }
     #[test]
@@ -1011,7 +1105,10 @@ mod tests {
             response.commands,
             ["launcher", "launch:terminal", "workspace:2"]
         );
+        let new=b"DWM_EVENT 2 reload 0 0\nCOMMAND focus:next\nCOMMAND move-workspace:2\nCOMMAND workspace:prev\nCOMMAND toggle-floating\nEND\n";
+        assert_eq!(parse_event_response(new,event).unwrap().commands.len(),4);
         for action in [
+            "layout:master","snap:right","move-workspace:-1","focus:other",
             "exec:/app/terminal",
             "launch:../evil",
             "launch:",
@@ -1052,9 +1149,15 @@ mod tests {
         );
         assert_eq!(response.widgets[1].text, "");
         assert_eq!(response.widgets[1].color, None);
+        let desktop = "DWM_EVENT 2 widget_update 0 0\nWIDGET 1152 -1 61\nWIDGET 1663 -1 62\nEND\n";
+        let result=parse_event_response(desktop.as_bytes(),event).unwrap();
+        assert_eq!(result.widgets.iter().map(|w|w.target).collect::<Vec<_>>(),[1152,1663]);
         for record in [
             "WIDGET 0 -1 61",
             "WIDGET 513 -1 61",
+            "WIDGET 1024 -1 61",
+            "WIDGET 1151 -1 61",
+            "WIDGET 1664 -1 61",
             "WIDGET 1 -2 61",
             "WIDGET 1 4294967296 61",
             "WIDGET 1 -1 00",
@@ -1161,6 +1264,15 @@ mod tests {
         assert!(requests.begin(&[20], 801, 601, 1));
         assert!(requests.begin(&[], 801, 601, 1));
         assert!(!requests.begin(&[], 801, 601, 1));
+    }
+
+    #[test]
+    fn changed_window_constraints_trigger_one_new_layout_request(){
+        let mut r=Requests::new();
+        assert!(r.begin_context(&[1,2],1000,700,0,&[(100,100),(200,100)]));
+        assert!(!r.begin_context(&[1,2],1000,700,0,&[(100,100),(200,100)]));
+        assert!(r.begin_context(&[1,2],1000,700,0,&[(100,100),(400,100)]));
+        assert_eq!(r.ids(),&[1,2]);
     }
 
     #[test]

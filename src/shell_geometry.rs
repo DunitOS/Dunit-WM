@@ -69,6 +69,25 @@ pub fn popup(
     .clamp(0, (height - h).max(0));
     (x, y, w, h)
 }
+/// Command menus align with the anchor's leading edge and clamp to the output.
+/// Row size fits text while keeping the menu usable on compact displays.
+pub fn commands_popup(anchor: Rect, width: i32, height: i32, count: usize,
+    menu_width: i32, row_h: i32, pad: i32) -> Rect {
+    let w = menu_width.max(1).min(width.max(1));
+    let h = (row_h.max(1) * count.max(1) as i32 + 2 * pad.max(0)).min(height.max(1));
+    let x = anchor.0.clamp(0, (width - w).max(0));
+    let y = if anchor.1 + anchor.3 + h <= height {
+        anchor.1 + anchor.3
+    } else {
+        anchor.1 - h
+    }.clamp(0, (height - h).max(0));
+    (x, y, w, h)
+}
+pub fn command_row(r: Rect, index: usize, count: usize, pad: i32) -> Rect {
+    let p = pad.max(0).min(r.2.min(r.3).max(0) / 2);
+    item_rect((r.0 + p, r.1 + p, r.2 - 2*p, r.3 - 2*p),
+        false, index, count, 0)
+}
 pub fn group_cell(r: Rect, index: usize, count: usize, presentation: &str, skin: &Visuals) -> Rect {
     if count == 0 || index >= count {
         return (r.0, r.1, 0, 0);
@@ -134,6 +153,19 @@ mod tests {
     }
     fn inside(a: Rect, b: Rect) -> bool {
         a.0 >= b.0 && a.1 >= b.1 && a.0 + a.2 <= b.0 + b.2 && a.1 + a.3 <= b.1 + b.3
+    }
+    #[test]
+    fn command_rows_align_to_panel_and_fit_output() {
+        let r = commands_popup((50, 0, 60, 28), 400, 300, 5, 240, 26, 6);
+        assert_eq!(r, (50, 28, 240, 142));
+        for i in 0..5 {
+            assert!(inside(command_row(r, i, 5, 6), r));
+        }
+        let r = commands_popup((310, 210, 8, 24), 320, 240, 16, 280, 32, 6);
+        assert!(inside(r, (0, 0, 320, 240)));
+        for i in 0..16 {
+            assert!(inside(command_row(r, i, 16, 6), r));
+        }
     }
     #[test]
     fn items_stay_clipped_with_large_gaps_and_preserve_remainder() {

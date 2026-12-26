@@ -1,6 +1,17 @@
 //! Shared decoration and client-surface painter used for live windows and isolated animation snapshots.
 use super::*;
 
+pub(super) fn accepts_point(effects: &window_effects::Effects, win: &Win, now: u64,
+    theme: &Theme, fx: &Effects, x: i32, y: i32, content: bool) -> bool {
+    if !fx.round_window_content {
+        let w = effects.input_geometry(win, now);
+        return if content { w.in_content(x,y) } else { w.contains(x,y) };
+    }
+    let (w, _, style) = effects.visual(win, now, theme, fx);
+    (!content || w.in_content(x,y))
+        && super::corner_clip::Shape::new(w.outer(),style.corner_radius).contains(x,y)
+}
+
 #[derive(Default)]
 pub struct BlurCache {
     sig: u64,
@@ -78,7 +89,7 @@ pub fn paint_with_blur_cache(
     apps: &Applications,
     mx: i32,
     my: i32,
-    _win_backing: &mut Vec<u32>,
+    win_backing: &mut Vec<u32>,
     argb_blit_logged: &mut bool,
     blur_a: &mut Vec<u32>,
     blur_b: &mut Vec<u32>,
@@ -96,7 +107,7 @@ pub fn paint_with_blur_cache(
         theme.title_unfocused
     };
     if fx.shadow > 0 {
-        draw_soft_shadow(skin,
+        draw_shape_shadow(skin,
             back,
             bw,
             bh,
@@ -107,9 +118,13 @@ pub fn paint_with_blur_cache(
             fx.corner_radius,
             fx.shadow,
             fx.shadow_alpha * a / 255,
+            fx.round_window_content,
         );
     }
-    // Rounded frame: top corners only, so the square-bottomed client
+    let shape = super::corner_clip::Shape::new(w.outer(), fx.corner_radius);
+    if fx.round_window_content { shape.capture(back,bw,bh,win_backing); }
+    let frame_radius = if fx.round_window_content { 0 } else { fx.corner_radius };
+    // Default rounded frame: top corners only, so the square-bottomed client
     // surface tucks flush against the bottom edge (no corner poke-through).
     // Skip the content rectangle so we neither waste work under opaque clients
     // nor clobber the background under translucent ARGB clients.
@@ -124,7 +139,7 @@ pub fn paint_with_blur_cache(
         oy,
         ow,
         oh,
-        fx.corner_radius,
+        frame_radius,
         RR_TOP,
         shade(bcol, skin.border_gradient_top),
         shade(bcol, skin.border_gradient_bottom),
@@ -323,4 +338,5 @@ pub fn paint_with_blur_cache(
             }
         }
     }
+    if fx.round_window_content { shape.composite(back,bw,bh,win_backing); }
 }
