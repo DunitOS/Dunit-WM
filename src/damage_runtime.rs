@@ -255,6 +255,12 @@ impl Cache {
             let y = v.content.1 - v.title_h - v.border;
             let ww = v.content.2 + 2 * v.border;
             let hh = v.content.3 + v.title_h + 2 * v.border;
+            // The opaque flag now also proves the full painter has a
+            // complete valid image. A non-null pointer alone is insufficient
+            // when the surface is used to establish occlusion.
+            let valid_image = w.surface_w > 0 && w.surface_h > 0 && !w.buf_ptr.is_null()
+                && (w.surface_w as usize).checked_mul(w.surface_h as usize)
+                    .and_then(|pixels| pixels.checked_mul(4)).is_some_and(|bytes| bytes <= w.buf_size);
             let surface = Surface {
                 content: Rect {
                     x: v.content.0,
@@ -270,7 +276,7 @@ impl Cache {
                 },
                 width: w.surface_w.max(0) as u32,
                 height: w.surface_h.max(0) as u32,
-                opaque: !(v.effects.round_window_content && v.effects.corner_radius > 0) && w.format == FORMAT_XRGB8888 && v.alpha == 255 && !w.buf_ptr.is_null(),
+                opaque: !(v.effects.round_window_content && v.effects.corner_radius > 0) && w.format == FORMAT_XRGB8888 && v.alpha == 255 && valid_image,
             };
             if let Some(client) = clients.iter().find(|client| client.pid == w.pid) {
                 if client.buffers.frame.is_some_and(|f| f.damage.continuous) {
@@ -383,9 +389,19 @@ impl Cache {
             bw as u32,
             bh as u32,
         ) else {
+            if c.trace { libdunit::println("[DAMAGE] conservative full fallback"); }
             self.cursor_ready = false;
             return Composition::Full;
         };
+        if p.occluded_pixels > 0 && c.trace {
+            libdunit::println(&alloc::format!("[DAMAGE] opaque occluded pixels={} rendered={}",p.occluded_pixels,p.pixels));
+        }
+        // The producer's committed image is retained independently of the
+        // desktop backbuffer and frame completion is still serviced by main.
+        // If no visible pixel or software cursor changed, do no paint/present.
+        if p.copies.is_empty() && !cursor_changed {
+            return Composition::Idle;
+        }
         let old_cursor = self.cursor_rect;
         if let Some(old) = old_cursor {
             crate::cursor::restore_under(back, bw, old, &self.cursor_under);

@@ -10,6 +10,12 @@ pub struct Rect {
     pub h: u32,
 }
 impl Rect {
+    fn contains(self, inner: Self) -> bool {
+        self.w > 0 && self.h > 0 && inner.w > 0 && inner.h > 0
+            && inner.x >= self.x && inner.y >= self.y
+            && i64::from(inner.x) + i64::from(inner.w) <= i64::from(self.x) + i64::from(self.w)
+            && i64::from(inner.y) + i64::from(inner.h) <= i64::from(self.y) + i64::from(self.h)
+    }
     pub fn intersects(self, b: Self) -> bool {
         self.w > 0
             && self.h > 0
@@ -43,6 +49,7 @@ pub struct Copy {
 pub struct Plan<'a> {
     pub copies: &'a [Copy],
     pub pixels: u64,
+    pub occluded_pixels: u64,
 }
 
 #[derive(Default)]
@@ -62,9 +69,10 @@ impl Planner {
     ) -> Option<Plan<'_>> {
         self.copies.clear();
         match plan_copies(&mut self.copies, surfaces, updates, blockers, width, height) {
-            Some(pixels) => Some(Plan {
+            Some((pixels, occluded_pixels)) => Some(Plan {
                 copies: &self.copies,
                 pixels,
+                occluded_pixels,
             }),
             None => {
                 self.copies.clear();
@@ -81,8 +89,9 @@ fn plan_copies(
     blockers: &[Rect],
     width: u32,
     height: u32,
-) -> Option<u64> {
-    let mut pixels = 0;
+) -> Option<(u64, u64)> {
+    let mut pixels = 0u64;
+    let mut occluded_pixels = 0u64;
     for u in updates {
         let s = surfaces.get(u.surface)?;
         let r = u.rect;
@@ -113,11 +122,25 @@ fn plan_copies(
             w: (right - x) as u32,
             h: (bottom - y) as u32,
         };
-        if blockers.iter().any(|b| b.intersects(d))
-            || surfaces[u.surface + 1..]
-                .iter()
-                .any(|s| s.cover.intersects(d))
-        {
+        if blockers.iter().any(|b| b.intersects(d)) {
+            return None;
+        }
+        // Walk above the dirty client in paint order. Only the FIRST
+        // intersecting cover can establish complete occlusion: an intervening
+        // translucent/rounded/frame/shadow layer may depend on the dirty
+        // pixels, including nearby visible output. Never skip past it to a
+        // later opaque window. The full planner remains conservative for
+        // partial overlaps and complex surfaces.
+        if let Some(upper) = surfaces[u.surface + 1..].iter().find(|s| s.cover.intersects(d)) {
+            if upper.opaque
+                && upper.content.w == upper.width
+                && upper.content.h == upper.height
+                && upper.cover.contains(upper.content)
+                && upper.content.contains(d)
+            {
+                occluded_pixels = occluded_pixels.checked_add(u64::from(d.w) * u64::from(d.h))?;
+                continue;
+            }
             return None;
         }
         copies.push(Copy {
@@ -126,9 +149,9 @@ fn plan_copies(
             y: (r.y as i64 + y - top) as u32,
             destination: d,
         });
-        pixels += d.w as u64 * d.h as u64;
+        pixels = pixels.checked_add(u64::from(d.w) * u64::from(d.h))?;
     }
-    Some(pixels)
+    Some((pixels, occluded_pixels))
 }
 
 pub fn apply(
@@ -379,6 +402,67 @@ mod tests {
             assert_eq!(accepted.pixels, 72);
             assert_eq!(planner.copies.capacity(), capacity);
         }
+    }
+
+    #[test]
+    fn large_4k_hidden_update_matches_independent_full_redraw_and_reveal() {
+        let (bw,bh)=(3840usize,2160usize);
+        let lower=Surface{content:Rect{x:100,y:140,w:2400,h:1500},
+            cover:Rect{x:80,y:100,w:2440,h:1560},width:2400,height:1500,opaque:true};
+        let upper=Surface{content:Rect{x:800,y:550,w:1200,h:900},
+            cover:Rect{x:780,y:510,w:1240,h:960},width:1200,height:900,opaque:true};
+        let hidden=Rect{x:900,y:550,w:64,h:64};
+        let mut lower_image=alloc::vec![0x00304050;lower.width as usize*lower.height as usize];
+        let upper_image=alloc::vec![0x0020a070;upper.width as usize*upper.height as usize];
+        let paint=|back:&mut[u32],show_upper:bool,lower_pixels:&[u32]|{
+            back.fill(0xff09101a);
+            for (s,pixels) in [(lower,lower_pixels),(upper,&upper_image)] {
+                if s==upper&&!show_upper{continue;}
+                assert!(apply(Copy{surface:0,x:0,y:0,destination:s.content},pixels,
+                    s.width as usize,s.height as usize,back,bw,bh));
+            }
+        };
+        let mut retained=alloc::vec![0;bw*bh];
+        paint(&mut retained,true,&lower_image);
+        for y in hidden.y as usize..(hidden.y as usize+hidden.h as usize) {
+            let at=y*lower.width as usize+hidden.x as usize;
+            lower_image[at..at+hidden.w as usize].fill(0x00e3a72d);
+        }
+        let mut planner=Planner::default();
+        let p=planner.plan(&[lower,upper],&[Update{surface:0,rect:hidden}],&[],bw as u32,bh as u32).unwrap();
+        assert_eq!(p.pixels,0);assert_eq!(p.occluded_pixels,4096);assert!(p.copies.is_empty());
+        let mut full=alloc::vec![0;bw*bh];
+        paint(&mut full,true,&lower_image);
+        assert_eq!(retained,full,"the hidden update cannot change any displayed pixel");
+        paint(&mut full,false,&lower_image);
+        let at=(lower.content.y as usize+hidden.y as usize)*bw+lower.content.x as usize+hidden.x as usize;
+        assert_eq!(retained[at],0xff20a070);
+        assert_eq!(full[at],0xffe3a72d,"fresh lower image survives occlusion and reveal");
+    }
+    #[test]
+    fn only_first_intersecting_complete_trustworthy_content_can_occlude() {
+        let lower=surface();
+        let upper=Surface{content:Rect{x:10,y:12,w:20,h:18},cover:Rect{x:8,y:4,w:24,h:30},
+            width:20,height:18,opaque:true};
+        let hidden=Update{surface:0,rect:Rect{x:2,y:4,w:4,h:3}};
+        let mut planner=Planner::default();
+        let u=[hidden];
+        let p=planner.plan(&[lower,upper],&u,&[],40,40).unwrap();
+        assert_eq!((p.pixels,p.occluded_pixels),(0,12));
+        let through=Surface{opaque:false,..upper};
+        assert!(planner.plan(&[lower,through,upper],&u,&[],40,40).is_none());
+        let scaled=Surface{width:24,..upper};
+        assert!(planner.plan(&[lower,scaled],&u,&[],40,40).is_none());
+        let invalid_cover=Surface{cover:Rect{x:12,y:14,w:4,h:3},..upper};
+        assert!(planner.plan(&[lower,invalid_cover],&u,&[],40,40).is_none());
+        let partially_hidden=Update{surface:0,rect:Rect{x:2,y:0,w:4,h:5}};
+        assert!(planner.plan(&[lower,upper],&[partially_hidden],&[],40,40).is_none());
+        assert!(planner.plan(&[lower,upper],&u,&[upper.cover],40,40).is_none());
+        let upper_update=Update{surface:1,rect:Rect{x:0,y:0,w:3,h:2}};
+        let both=[Update{surface:0,rect:u[0].rect},upper_update];
+        let p=planner.plan(&[lower,upper],&both,&[],40,40).unwrap();
+        assert_eq!((p.pixels,p.occluded_pixels),(6,12));
+        assert_eq!(p.copies.len(),1);assert_eq!(p.copies[0].surface,1);
     }
 
 }
