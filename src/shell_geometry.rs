@@ -1,7 +1,13 @@
 //! Pure shell geometry shared by hit testing and painting.
-use dunit_style::shell::Visuals;
+use dunit_style::shell::{GlassMaterial, Visuals};
 
 pub type Rect = (i32, i32, i32, i32);
+
+/// The physical optical rim alone consumes the live hover point. Manual glass
+/// has a fixed directional highlight, and zero highlight paints no rim.
+pub fn glass_pointer(glass: GlassMaterial, hot: Option<(i32, i32)>) -> Option<(i32, i32)> {
+    hot.filter(|_| glass.physical() && glass.highlight > 0)
+}
 pub fn intersect(a: Rect, b: Rect) -> Rect {
     let x = a.0.max(b.0);
     let y = a.1.max(b.1);
@@ -153,6 +159,24 @@ mod tests {
     }
     fn inside(a: Rect, b: Rect) -> bool {
         a.0 >= b.0 && a.1 >= b.1 && a.0 + a.2 <= b.0 + b.2 && a.1 + a.3 <= b.1 + b.3
+    }
+    #[test]
+    fn glass_pointer_tracks_only_enabled_physical_glint() {
+        use dunit_style::shell::GlassPreset;
+        let a = Some((31, 48));
+        let b = Some((32, 48));
+        for preset in [GlassPreset::Regular, GlassPreset::Clear] {
+            let glass = GlassMaterial::preset(preset);
+            assert_eq!(glass_pointer(glass, a), a);
+            assert_ne!(glass_pointer(glass, a), glass_pointer(glass, b));
+            assert_eq!(glass_pointer(glass, None), None);
+            // Refraction is independent of the live highlight.
+            assert_eq!(glass_pointer(GlassMaterial { refraction: 0, ..glass }, a), a);
+            assert_eq!(glass_pointer(GlassMaterial { highlight: 0, ..glass }, a), None);
+        }
+        let manual = GlassMaterial { highlight: 185, ..GlassMaterial::default() };
+        assert_eq!(glass_pointer(manual, a), None);
+        assert_eq!(glass_pointer(GlassMaterial::preset(GlassPreset::None), b), None);
     }
     #[test]
     fn command_rows_align_to_panel_and_fit_output() {

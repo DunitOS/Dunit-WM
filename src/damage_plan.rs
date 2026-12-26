@@ -281,6 +281,74 @@ impl PresentBatch {
     }
 }
 
+/// Limit optional old-frame comparison to the same 8 Mi-pixel budget as
+/// retained desktop transform layers. Larger modes keep the full path.
+const MAX_SNAPSHOT_PIXELS: usize = 8 * 1024 * 1024;
+
+/// One-shot snapshot of an actually published complete CPU image. It is
+/// captured only for a proven eligible optical-only retained scene and consumed
+/// after the *entire* normal painter finishes. No estimate of the optical halo,
+/// compositing order, overlapping blur read, or cursor footprint is needed.
+#[derive(Default)]
+pub(crate) struct PixelSnapshot {
+    pixels: Vec<u32>,
+    extent: Option<(usize, usize)>,
+}
+impl PixelSnapshot {
+    pub fn invalidate(&mut self) {
+        self.extent = None;
+    }
+    pub fn capture(&mut self, back: &[u32], width: usize, height: usize) -> bool {
+        self.invalidate();
+        if width == 0 || height == 0 || width > i32::MAX as usize
+            || height > i32::MAX as usize || width.checked_mul(height) != Some(back.len())
+            || back.len() > MAX_SNAPSHOT_PIXELS {
+            return false;
+        }
+        self.pixels.clear();
+        if self.pixels.try_reserve_exact(back.len()).is_err() {
+            return false;
+        }
+        self.pixels.extend_from_slice(back);
+        self.extent = Some((width, height));
+        true
+    }
+    /// A valid empty batch means the new final pixels are identical; None
+    /// requires the existing complete-frame publication. A changed band spans
+    /// contiguous dirty rows, bounding the actual changed columns, not guessed
+    /// component geometry. Bands are disjoint, bounded, and use final pixels.
+    pub fn take_batch(&mut self, back: &[u32], width: usize, height: usize) -> Option<PresentBatch> {
+        if self.extent.take() != Some((width, height)) || self.pixels.len() != back.len() {
+            return None;
+        }
+        let mut batch = PresentBatch::default();
+        let mut run: Option<(usize, usize, usize, usize)> = None;
+        let mut finish = |(left, right, top, bottom): (usize,usize,usize,usize)| {
+            batch.add(Rect { x: left as i32, y: top as i32,
+                w: (right-left) as u32, h: (bottom-top) as u32 }, width, height)
+        };
+        for (y, (old, new)) in self.pixels.chunks_exact(width).zip(back.chunks_exact(width)).enumerate() {
+            if old == new {
+                if let Some(r) = run.take() { if !finish(r) { return None; } }
+                continue;
+            }
+            // Equal rows use the optimized slice comparison. Only dirty rows
+            // need their precise first/last changed pixel found.
+            let left = old.iter().zip(new).position(|(a,b)| a != b)?;
+            let right = old.iter().zip(new).rposition(|(a,b)| a != b)? + 1;
+            run = Some(match run {
+                Some((l,r,t,_)) => (l.min(left), r.max(right), t, y+1),
+                None => (left, right, y, y+1),
+            });
+        }
+        if let Some(r) = run { if !finish(r) { return None; } }
+        // Bounded publication is worthwhile only for a minority of the frame.
+        // A broad optical interaction or fragmented update is safely full.
+        if batch.pixels() > back.len() as u64 / 2 { return None; }
+        Some(batch)
+    }
+}
+
 pub fn apply(
     copy: Copy,
     source: &[u32],
@@ -761,6 +829,52 @@ mod tests {
         assert_ne!(old_fallback,final_image);
         old_fallback.copy_from_slice(&final_image);
         assert_eq!(old_fallback,final_image);
+    }
+    #[test]
+    fn completed_optical_pixels_cover_propagated_changes_without_geometry_assumptions() {
+        let (w,h) = (128usize,64usize);
+        let old = alloc::vec![0xff123456;w*h];
+        let mut new = old.clone();
+        // A changed rim, separate later blur propagation beyond its footprint,
+        // plus an independently composed distant software cursor.
+        for (x,y) in [(7,3),(18,3),(8,4),(22,4),(24,17),(25,18),(107,57),(108,58)] {
+            new[y*w+x] ^= 0x0000ffff;
+        }
+        let mut snap = PixelSnapshot::default();
+        assert!(snap.capture(&old,w,h));
+        let batch = snap.take_batch(&new,w,h).unwrap();
+        assert_eq!(batch.rects(), &[[7,3,16,2],[24,17,2,2],[107,57,2,2]]);
+        let mut display = old.clone();
+        for &[x,y,rw,rh] in batch.rects() {
+            for i in y as usize..(y+rh) as usize {
+                let a = i*w+x as usize;
+                display[a..a+rw as usize].copy_from_slice(&new[a..a+rw as usize]);
+            }
+        }
+        assert_eq!(display,new);
+        assert!(snap.take_batch(&new,w,h).is_none()); // one-shot
+        assert!(snap.capture(&new,w,h));
+        assert_eq!(snap.take_batch(&new,w,h).unwrap().len(),0);
+    }
+    #[test]
+    fn optical_snapshot_rejects_stale_geometry_fragmentation_and_broad_damage() {
+        let (w,h)=(64usize,64usize);
+        let old=alloc::vec![0u32;w*h];
+        let mut snap=PixelSnapshot::default();
+        assert!(snap.capture(&old,w,h));
+        assert!(snap.take_batch(&old,32,128).is_none()); // same length, different mode
+        assert!(!snap.capture(&old,usize::MAX,2));
+        assert!(snap.take_batch(&old,w,h).is_none());
+        assert!(snap.capture(&old,w,h));
+        snap.invalidate();
+        assert!(snap.take_batch(&old,w,h).is_none());
+        let mut fragmented=old.clone();
+        for y in (0..34).step_by(2) { fragmented[y*w+1]=1; }
+        assert!(snap.capture(&old,w,h));
+        assert!(snap.take_batch(&fragmented,w,h).is_none()); // 17 disjoint bands
+        assert!(snap.capture(&old,w,h));
+        let changed=alloc::vec![1u32;w*h];
+        assert!(snap.take_batch(&changed,w,h).is_none());
     }
     #[test]
     fn batch_bound_and_geometry_rejections_are_transactional() {

@@ -356,10 +356,12 @@ impl Shell {
             .any(|p| self.visible(p, x, y) && in_rect(p.rect, x, y))
             || self.popup.is_some()
     }
-    /// Hash of all pointer-sensitive shell hover/autohide state so pointer movement
-    /// inside client windows does not invalidate the cached desktop scene.
-    pub fn hover_token(&self, x: i32, y: i32) -> u64 {
+    /// Retain the hover/autohide hash and, only for a visible physical glint,
+    /// the exact pointer position consumed by paint. Moving within one hot
+    /// component must update its optical rim without invalidating ordinary UI.
+    pub fn hover_token(&self, x: i32, y: i32) -> (u64, Option<(i32, i32)>) {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut pointer = None;
         for panel in &self.panels {
             let vis = self.visible(panel, x, y);
             h = (h ^ u64::from(vis)).wrapping_mul(0x100_0000_01b3);
@@ -368,11 +370,13 @@ impl Shell {
                     let hot = cell.rect.2 > 0 && cell.rect.3 > 0 && in_rect(cell.rect, x, y);
                     if hot {
                         h = (h ^ (cell.component as u64 + 1)).wrapping_mul(0x100_0000_01b3);
+                        let glass = dunit_style::shell::GlassMaterial::from_style(&cell.hover);
+                        pointer = pointer.or_else(|| geometry::glass_pointer(glass, Some((x, y))));
                     }
                 }
             }
         }
-        h
+        (h, pointer)
     }
     pub fn first_quicksettings_anchor(&self) -> Option<(Rect, Edge)> {
         self.panels.iter().find_map(|panel| {
@@ -726,7 +730,7 @@ impl Shell {
                             col,
                         );
                     }
-                    crate::liquid_glass::glint_interactive(back,bw,bh,r,component_radius,crate::liquid_glass::Material::from_style(glass),hot.then_some((mx,my)));
+                    crate::liquid_glass::glint_interactive(back,bw,bh,r,component_radius,crate::liquid_glass::Material::from_style(glass),geometry::glass_pointer(glass,hot.then_some((mx,my))));
                     let fg=visual.color.unwrap_or_else(||color(style,"color",c.color.unwrap_or(theme.panel_text)));
                     let px = number(
                         style,

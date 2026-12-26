@@ -47,9 +47,10 @@ struct PlanningScratch {
 }
 
 pub struct Cache {
-    previous: Option<Key>,
+    previous: Option<(Key, Option<(i32,i32)>)>,
     planning: PlanningScratch,
-    present: Vec<u32>,
+    pub(super) present: Vec<u32>,
+    pub(super) optical: plan::PixelSnapshot,
     announced: bool,
     pub(super) cursor_rect: Option<(i32, i32, usize, usize)>,
     pub(super) cursor_under: Vec<u32>,
@@ -135,16 +136,37 @@ fn present_regions(
     })
 }
 
+/// The normal full painter has already finished. Compare its complete output
+/// to the prior accepted image. On any failure, the caller still owns a fully
+/// valid new frame and takes the ordinary full-publication/fallback path.
+pub(super) fn publish_optical(
+    snapshot: &mut plan::PixelSnapshot, scratch: &mut Vec<u32>,
+    shared_back_handle: Option<u32>, back: &[u32], bw: usize, bh: usize,
+    performance: &mut crate::performance::Profiler, trace: bool,
+) -> bool {
+    let Some(batch) = snapshot.take_batch(back,bw,bh) else { return false; };
+    if !present_regions(shared_back_handle,back,bw,bh,&batch,scratch,performance) {
+        return false;
+    }
+    if trace {
+        libdunit::println(&alloc::format!("[DAMAGE] optical repainted={} presented={} regions={}",
+            back.len(),batch.pixels(),batch.len()));
+    }
+    true
+}
+
 impl Cache {
     pub fn invalidate(&mut self) {
         self.previous = None;
         self.cursor_ready = false;
+        self.optical.invalidate();
     }
     pub fn new() -> Self {
         Self {
             previous: None,
             planning: PlanningScratch::default(),
             present: Vec::new(),
+            optical: plan::PixelSnapshot::default(),
             announced: false,
             cursor_rect: None,
             cursor_under: Vec::new(),
@@ -216,10 +238,11 @@ impl Cache {
                 format: v.format,
             });
         }
+        let (shell_hover, optical_pointer) = c.shell.hover_token(c.mouse.0, c.mouse.1);
         let key = Key {
             epoch: c.epoch,
             shell: c.shell.revision,
-            shell_hover: c.shell.hover_token(c.mouse.0, c.mouse.1),
+            shell_hover,
             title_hover,
             ws: c.workspace,
             focus: c.focused,
@@ -289,8 +312,18 @@ impl Cache {
             libdunit::println("[DAMAGE] scene reusable");
             self.announced = true;
         }
-        let same = stable && self.previous.as_ref() == Some(&key);
-        self.previous = if stable { Some(key) } else { None };
+        let same_scene = stable && self.previous.as_ref().is_some_and(|(old,_)|old==&key);
+        let old_pointer = self.previous.as_ref().and_then(|(_,p)|*p);
+        let same = same_scene && old_pointer == optical_pointer;
+        self.optical.invalidate();
+        if same_scene && self.cursor_ready && planning.updates.is_empty()
+            && old_pointer.is_some() && optical_pointer.is_some() && old_pointer != optical_pointer {
+            // The retained backing still holds the actual last successful CPU
+            // publication. Only the optical point changed. Repaint normally
+            // and compare *all* final pixels, including overlapping effects.
+            self.optical.capture(back,bw,bh);
+        }
+        self.previous = if stable { Some((key,optical_pointer)) } else { None };
         if !same || !self.cursor_ready {
             self.cursor_ready = false;
             return Composition::Full;

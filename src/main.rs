@@ -1780,6 +1780,9 @@ fn run_desktop_session(
                     desktop_ready_announced: &mut desktop_ready_announced,
                     cursor_rect: &mut damage_cache.cursor_rect,
                     cursor_under: &mut damage_cache.cursor_under,
+                    optical: &mut damage_cache.optical,
+                    present_scratch: &mut damage_cache.present,
+                    damage_trace,
                 });
                 if retired_shared {
                     if !scanout.retire_hardware_path(&mut damage_cache) {

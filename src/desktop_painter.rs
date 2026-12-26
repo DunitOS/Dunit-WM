@@ -70,6 +70,9 @@ pub(super) struct Context<'a> {
     pub desktop_ready_announced: &'a mut bool,
     pub cursor_rect: &'a mut Option<(i32, i32, usize, usize)>,
     pub cursor_under: &'a mut Vec<u32>,
+    pub optical: &'a mut crate::damage_plan::PixelSnapshot,
+    pub present_scratch: &'a mut Vec<u32>,
+    pub damage_trace: bool,
 }
 
 #[inline(always)]
@@ -260,6 +263,9 @@ pub(super) fn paint(c: Context<'_>) -> bool {
         desktop_ready_announced,
         cursor_rect,
         cursor_under,
+        optical,
+        present_scratch,
+        damage_trace,
     } = c;
     let duration_ms = if clock_valid { anim_duration_ms } else { 0 };
     let workspace_view = desktop_tracks.sample(
@@ -1387,24 +1393,24 @@ pub(super) fn paint(c: Context<'_>) -> bool {
 
     let pixels = u64::from(fb.width) * u64::from(fb.height);
     let mut retired_shared = false;
-    let mut present_result = libdunit::EOPNOTSUPP;
-    if let Some(handle) = shared_back_handle {
-        let perf_present = performance.stamp();
-        present_result = libdunit::display_present_shared(handle, fb.width, fb.height, &[], None);
-        performance.present(perf_present, pixels, present_result == 0);
-        // The entire CPU frame is ready. Any shared failure may try the
-        // ordinary framebuffer, but only a successful full present can
-        // retire the hardware path. Never expose a stale partial scanout.
-        retired_shared = present_result != 0;
-    }
-    if shared_back_handle.is_none() || retired_shared {
-        // A different scanout backing may have no prior desktop pixels.
-        // Blit the whole composed frame once, not only new damage. The
-        // framebuffer syscall still enforces the display lease/backend.
-        let bytes = unsafe { core::slice::from_raw_parts(back.as_ptr() as *const u8, back.len() * 4) };
-        let perf_present = performance.stamp();
-        present_result = libdunit::fb_present(bytes, fb.width, fb.height, 0, 0);
-        performance.present_legacy(perf_present, pixels, present_result == 0, bytes.len(), false);
+    let mut present_result = 0;
+    if !crate::damage_runtime::publish_optical(optical,present_scratch,shared_back_handle,
+        back,bw,bh,performance,damage_trace) {
+        // The complete new image is already rendered. A partial failure (shared
+        // or ordinary framebuffer) cannot cause a transition with stale pixels.
+        if let Some(handle) = shared_back_handle {
+            let perf_present = performance.stamp();
+            present_result = libdunit::display_present_shared(handle, fb.width, fb.height, &[], None);
+            performance.present(perf_present, pixels, present_result == 0);
+            // Only a successful full legacy present can retire the hardware path.
+            retired_shared = present_result != 0;
+        }
+        if shared_back_handle.is_none() || retired_shared {
+            let bytes = unsafe { core::slice::from_raw_parts(back.as_ptr() as *const u8, back.len() * 4) };
+            let perf_present = performance.stamp();
+            present_result = libdunit::fb_present(bytes, fb.width, fb.height, 0, 0);
+            performance.present_legacy(perf_present, pixels, present_result == 0, bytes.len(), false);
+        }
     }
     if present_result != 0 {
         libdunit::println("gui_server: FAIL framebuffer present");
