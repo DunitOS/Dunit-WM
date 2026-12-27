@@ -264,10 +264,10 @@ pub(super) fn fill_rrect_grad_cutout(
 /// Layered soft drop shadow under a rounded rect: `spread` nested black rounded
 /// rects, each at `alpha/spread`, so overlap accumulates into a soft falloff.
 /// Offset down-right a touch for a light-from-above look. The opaque window
-/// interior [x,y,w,h] is skipped — it gets overdrawn, so shadowing it is wasted
-/// work (this is the bulk of the pixels, so skipping keeps the effect cheap).
+/// rounded silhouette is skipped; its corner holes must still receive shadow.
+/// Skipping the entire bounding rectangle leaves four bright square corners.
 pub(super) fn draw_soft_shadow(skin: &dunit_style::shell::Visuals, buf: &mut [u32], bw: usize, bh: usize, x: i32, y: i32, w: i32, h: i32, r: i32, spread: i32, alpha: i32) {
-    draw_shape_shadow(skin,buf,bw,bh,x,y,w,h,r,spread,alpha,false);
+    draw_shape_shadow(skin,buf,bw,bh,x,y,w,h,r,spread,alpha,true);
 }
 
 /// Rounded clients leave four transparent holes inside the bounding box.
