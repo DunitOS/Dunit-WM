@@ -13,6 +13,8 @@ impl SurfaceKey {
     pub fn new(conn: u32, object: u64) -> Option<Self> {
         (conn != 0 && object != 0).then_some(Self { conn, object })
     }
+    pub fn connection(self)->u32{self.conn}
+    pub fn object(self)->u64{self.object}
 }
 
 /// A shell slot plus its current authenticated native object. The shell

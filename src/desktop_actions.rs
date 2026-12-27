@@ -65,7 +65,7 @@ pub fn run(action: settings::policy::Action, c: &mut Context) {
             move_workspace(c,focus,ws);
         }
         Action::FocusCycle(direction)=>{
-            let visible:Vec<bool>=c.wins.iter().map(|w|w.alive&&!w.is_related()&&!w.minimized&&w.ws==*c.ws).collect();
+            let visible:Vec<bool>=c.wins.iter().enumerate().map(|(i,_)|crate::related_surface::focus_cycle_eligible(c.wins,c.z,i,*c.ws)).collect();
             if let Some(i)=settings::window_navigation::cycle_focus(c.z,&visible,direction){
                 crate::related_surface::reorder_after_root_cycle(c.wins,c.z);
                 libdunit::println(&alloc::format!("gui_server: focus cycle pid={} workspace={}",c.wins[i].pid,*c.ws+1));

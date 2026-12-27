@@ -1112,6 +1112,7 @@ pub(super) fn serve_two_clients(
     {
         assert!(server.configure_surface_admission(1,4,32));
         server.enable_surface_extensions(true,cfg!(feature="native-related-surface"));
+        let _=server.enable_modal_surface(cfg!(feature="native-modal-surface"));
         server.tick(frame_runtime::monotonic_ns().unwrap_or(0));
     }
     let mut transfers=transfer_runtime::Runtime::new(cfg.settings.transfers.timeout_ms as u64);
@@ -1251,9 +1252,8 @@ pub(super) fn complete_desktop_frames(server: &mut Server, clients: &mut [Client
 
 /// Current topmost keyboard window, independent of pointer hover.
 pub(super) fn keyboard_window(wins: &[Win], z: &[usize], workspace: usize) -> Option<usize> {
-    z.iter().rev().copied().find(|&i| {
-        crate::related_surface::visible(wins,i,workspace)
-    })
+    let top=z.iter().rev().copied().find(|&i|crate::related_surface::visible(wins,i,workspace))?;
+    crate::related_surface::keyboard_target(wins,z,top,workspace)
 }
 /// Keep OUT before IN and both before the next input to a newly focused client.
 pub(super) fn sync_keyboard_focus(

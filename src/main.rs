@@ -968,10 +968,16 @@ fn run_desktop_session(
         let release = !left && prev_left;
         let right = m.right();
         let mut rpress = right && !prev_right;
+        // A modal can map while its owner held a pointer/WM capture.
+        // Revoke only a now-blocked capture before routing any new edges.
+        if drag.is_some_and(|d|related_surface::modal_blocker(&wins,&z,d.window()).is_some()){drag=None;}
+        if pressed_win.is_some_and(|i|related_surface::modal_blocker(&wins,&z,i).is_some()){
+            pressed_win=None;cancel_multi_grab(server,clients);transfers.end_press();
+        }
         // A held native surface grab owns subsequent button edges even when
         // the cursor has crossed into a sibling or onto compositor controls.
         if let Some(wi)=multi_grab_window(server,clients,&wins) {
-            if wins[wi].ws!=current_ws { cancel_multi_grab(server,clients); }
+            if wins[wi].ws!=current_ws || related_surface::modal_blocker(&wins,&z,wi).is_some() { cancel_multi_grab(server,clients); }
             else {
                 let (x,y)=effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy);
                 if press {send_window_pointer(server,clients,&wins[wi],IN_DOWN,x,y,0,pointer.modifiers);pressed_win=Some(wi);press=false;}
@@ -979,6 +985,10 @@ fn run_desktop_session(
             }
         } else if server.pointer_grab().is_some() {cancel_multi_grab(server,clients);}
         if (press||rpress) && related_surface::dismiss_outside(server,clients,&wins,&z,&effects,animation_now,current_ws,wx,wy,press,&skin,&theme,&fx) {
+            press=false;rpress=false;
+        }
+        if (press||rpress) && !menu_open&&!qs_open&&!switcher.active&&!shell.commands_open()&&!shell.contains(mx,my)
+            && related_surface::block_press(server,clients,&wins,&mut z,&effects,animation_now,current_ws,wx,wy,press,&skin,&theme,&fx) {
             press=false;rpress=false;
         }
         if press {if let Some(target)=shell.event_target(mx,my){shell_clicks.push(target);}}
@@ -1029,6 +1039,7 @@ fn run_desktop_session(
                 zi -= 1;
                 let wi = z[zi];
                 if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].shell_id(),animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, true) {
+                    if related_surface::modal_blocker(&wins,&z,wi).is_some(){break;}
                     z.retain(|&i| i != wi);
                     z.push(wi);
                     sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,false,pointer.modifiers);
@@ -1139,7 +1150,7 @@ fn run_desktop_session(
                     break;
                 }
             }
-            if let Some(wi)=hit {
+            if let Some(wi)=hit.filter(|&i|related_surface::modal_blocker(&wins,&z,i).is_none()) {
                 let visual=effects.input_geometry(&wins[wi],animation_now);
                 effects.cancel_geometry(wins[wi].shell_id());
                 if !wins[wi].is_related()&&(visual.sw,visual.sh)!=(wins[wi].sw,wins[wi].sh){wins[wi].desired_size=Some((visual.sw,visual.sh));reconfigure_client(server,clients,&wins[wi],visual.sw as u32,visual.sh as u32,1);}
@@ -1252,6 +1263,7 @@ fn run_desktop_session(
         // transfer takes it over, including a first movement outside its window.
         let cur=multi_grab_window(server,clients,&wins).or(if left&&!transfers.dragging(){pressed_win.filter(|wi|wins[*wi].alive).or(cur)}else{cur});
         let cur=pointer_modes.owner().and_then(|pid|wins.iter().position(|w|w.pid==pid&&w.alive)).or(cur);
+        let cur=cur.filter(|&wi|related_surface::modal_blocker(&wins,&z,wi).is_none());
         let same_target = cur == input_focus;
         if !same_target {
             if let Some(old) = input_focus {
@@ -1299,7 +1311,7 @@ fn run_desktop_session(
                 }
             }
             else if let Some(wi) = pressed_win {
-                if wins[wi].alive {
+                if wins[wi].alive && related_surface::modal_blocker(&wins,&z,wi).is_none() {
                     let (x,y)=effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy);send_window_pointer(server,clients,&wins[wi],IN_UP,x,y, 0, pointer.modifiers);
                 }
             }
@@ -1756,6 +1768,7 @@ fn run_desktop_session(
                     && !effects.covers(wins[wi].shell_id(),animation_now)
                     && window_painter::accepts_point(&effects,&wins[wi],animation_now,&theme,&fx,wx,wy,false)
                 }).and_then(|wi| {
+                    if related_surface::modal_blocker(&wins,&z,wi).is_some(){return None;}
                     let win=&wins[wi];
                     let visual=effects.input_geometry(win,animation_now);
                     if visual.in_close(wx,wy,&skin) || visual.in_min(wx,wy,&skin) || visual.in_max(wx,wy,&skin) {None}
