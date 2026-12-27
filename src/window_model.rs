@@ -337,6 +337,7 @@ pub(super) struct Win {
 }
 
 impl Win {
+    pub(super) fn shell_id(&self) -> u32 { self.id.get() }
     pub(super) fn target(&self) -> Option<WindowTarget> {
         self.alive.then_some(WindowTarget { id: self.id, surface: self.surface? })
     }

@@ -4,7 +4,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Grant { pub token:u32, pub pid:u32, pub born:u64, pub workspace:usize, pub geometry:Geometry }
+pub struct Grant { pub token:u32, pub window_id:u32, pub born:u64, pub workspace:usize, pub geometry:Geometry }
 pub type Geometry = (i32,i32,i32,i32);
 /// Live limits are derived from compositor-owned workarea, current decoration
 /// metrics and app-specific minima. A script can never supply these limits.
@@ -56,8 +56,8 @@ fn decimal(s:&str,max:u32)->Option<u32>{
     s.parse::<u32>().ok().filter(|n|*n>0&&*n<=max)
 }
 impl Grant {
-    pub fn matches(self,pid:u32,born:u64,workspace:usize,active:usize,visible:bool)->bool{
-        visible&&self.pid==pid&&self.born==born&&self.workspace==workspace&&workspace==active
+    pub fn matches(self,window_id:u32,born:u64,workspace:usize,active:usize,visible:bool)->bool{
+        visible&&self.window_id==window_id&&self.born==born&&self.workspace==workspace&&workspace==active
     }
 }
 /// Validate the entire batch before exposing any mutation. An already moved
@@ -108,13 +108,13 @@ mod tests{
         for x in ["window:0:focus","window:+2:focus","window:1:move:10","window:1:move:0","window:1:close","window:01:float","window:2147483648:focus","window:1:focus:extra"]{assert!(decode(x).is_none(),"{x}");}
     }
     #[test] fn grant_does_not_follow_reused_pid_or_workspace(){
-        let g=Grant{token:1,pid:5,born:9,workspace:0,geometry:(30,40,315,225)};
+        let g=Grant{token:1,window_id:5,born:9,workspace:0,geometry:(30,40,315,225)};
         assert!(g.matches(5,9,0,0,true));
         assert!(!g.matches(5,10,0,0,true));assert!(!g.matches(5,9,1,1,true));
         assert!(!g.matches(5,9,0,1,true));assert!(!g.matches(5,9,0,0,false));
     }
     #[test] fn geometry_checks_bounds_minima_capture_and_snapshot_before_any_command(){
-        let g=Grant{token:1,pid:5,born:9,workspace:0,geometry:(30,40,315,225)};
+        let g=Grant{token:1,window_id:5,born:9,workspace:0,geometry:(30,40,315,225)};
         let other=Grant{token:2,..g};
         let limits=Limits{outer:g.geometry,workarea:(10,20,800,600),minimum:(250,180),floating:true,captured:false};
         let edit=Op::Geometry((100,100,300,200));
@@ -133,7 +133,7 @@ mod tests{
         assert!(authorize_geometry(&[(g,edit)],|_|None).is_err());
     }
     #[test] fn authorization_is_atomic_and_independent_of_focus_order(){
-        let a=Grant{token:55,pid:10,born:4,workspace:0,geometry:(30,40,315,225)};let b=Grant{token:56,pid:22,born:12,workspace:0,geometry:(30,40,315,225)};
+        let a=Grant{token:55,window_id:10,born:4,workspace:0,geometry:(30,40,315,225)};let b=Grant{token:56,window_id:22,born:12,workspace:0,geometry:(30,40,315,225)};
         let input=|items:&[&str]|items.iter().map(|s|String::from(*s)).collect::<Vec<_>>();
         let ok=input(&["window:56:focus","window:55:move:2"]);
         assert_eq!(authorize(&ok,&[a,b],2,|_|true).unwrap(),[(b,Op::Focus),(a,Op::Move(1))]);

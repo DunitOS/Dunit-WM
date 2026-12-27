@@ -113,7 +113,7 @@ pub(super) fn reconcile_surfaces(
                     wins[wi].buf_ptr = core::ptr::null();
                     wins[wi].buf_size = 0;
                     wins[wi].motion = None;
-                    effects.surface_lost(pid);
+                    effects.surface_lost(wins[wi].shell_id());
                     switcher.cancel();
                 }
             }
@@ -327,7 +327,7 @@ impl Environment<'_> {
             if !w.alive {
                 continue;
             }
-            if let Some(c) = clients.iter().find(|c| Some(w.id) == c.window_id && w.surface.is_some() && w.surface == c.surface_key() && !c.surface_lost) {
+            if let Some(c) = clients.iter().find(|c| c.owns_window(w)) {
                 w.buf_ptr = c.buf_ptr;
                 w.buf_size = c.buf_size;
                 w.surface_w = c.surf_w as i32;

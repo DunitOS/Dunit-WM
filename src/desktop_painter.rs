@@ -289,7 +289,7 @@ pub(super) fn paint(c: Context<'_>) -> bool {
             } else {
                 ws_fade
             },
-        ) * effects.alpha(w.pid, animation_now)
+        ) * effects.alpha(w.shell_id(), animation_now)
             / 255
             * w.opacity as u32
             / 255) as i32
@@ -304,7 +304,7 @@ pub(super) fn paint(c: Context<'_>) -> bool {
             if !w.alive
                 || w.ws != current_ws
                 || w.minimized
-                || effects.covers(w.pid, animation_now)
+                || effects.covers(w.shell_id(), animation_now)
                 || w.format != FORMAT_XRGB8888
                 || w.buf_ptr.is_null()
             {
@@ -336,7 +336,7 @@ pub(super) fn paint(c: Context<'_>) -> bool {
             if !w.alive
                 || w.ws != current_ws
                 || w.minimized
-                || effects.covers(w.pid, animation_now)
+                || effects.covers(w.shell_id(), animation_now)
                 || w.format != FORMAT_ARGB8888
                 || w.buf_ptr.is_null()
             {
@@ -426,7 +426,7 @@ pub(super) fn paint(c: Context<'_>) -> bool {
                 if !bw_win.alive
                     || bw_win.ws != current_ws
                     || bw_win.minimized
-                    || effects.covers(bw_win.pid, animation_now)
+                    || effects.covers(bw_win.shell_id(), animation_now)
                 {
                     continue;
                 }
@@ -712,7 +712,7 @@ pub(super) fn paint(c: Context<'_>) -> bool {
     // Paint windows bottom to top with window and workspace opacity.
     for (pos, &wi) in z.iter().enumerate() {
         let w = &wins[wi];
-        if !w.alive || w.ws != current_ws || w.minimized || effects.covers(w.pid, animation_now) {
+        if !w.alive || w.ws != current_ws || w.minimized || effects.covers(w.shell_id(), animation_now) {
             continue;
         }
         let is_focused = focused == Some(wi);

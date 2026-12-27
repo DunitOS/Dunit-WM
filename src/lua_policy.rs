@@ -37,8 +37,8 @@ impl Requests {
         self.snapshot = Some((ids.to_vec(), width, height, workspace,minima.to_vec()));
         true
     }
-    pub fn owns_failure(&self,pid:u32,ws:usize)->bool{
-        self.snapshot.as_ref().is_some_and(|(ids,_,_,req,_)|ws==*req&&ids.contains(&pid))
+    pub fn owns_failure(&self,window_id:u32,ws:usize)->bool{
+        self.snapshot.as_ref().is_some_and(|(ids,_,_,req,_)|ws==*req&&ids.contains(&window_id))
     }
     pub fn ids(&self) -> &[u32] {
         self.snapshot
@@ -218,8 +218,8 @@ impl Property {
 }
 /// Reject an explicit geometry request alongside a competing geometry track
 /// for the same live target. Other-window and paint-only tracks are allowed.
-pub fn geometry_animation_conflicts(pid:u32,actions:&[Animation])->bool {
-    pid!=0&&actions.iter().any(|a|a.window_id==pid&&a.property.as_ref().is_some_and(|p|p.commits_geometry()))
+pub fn geometry_animation_conflicts(window_id:u32,actions:&[Animation])->bool {
+    window_id!=0&&actions.iter().any(|a|a.window_id==window_id&&a.property.as_ref().is_some_and(|p|p.commits_geometry()))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Animation {

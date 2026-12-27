@@ -879,7 +879,7 @@ fn run_desktop_session(
         }
 
         for commit in effects.take_geometry_commits(&wins,animation_now) {
-            if let Some(w)=wins.iter_mut().find(|w|w.pid==commit.pid) {
+            if let Some(w)=wins.iter_mut().find(|w|w.shell_id()==commit.window_id) {
                 w.cx=commit.cx;w.cy=commit.cy;
                 if w.sw!=commit.width||w.sh!=commit.height {
                     w.sw=commit.width;w.sh=commit.height;w.desired_size=Some((commit.width,commit.height));
@@ -968,7 +968,7 @@ fn run_desktop_session(
             && !desktop_motion::changed(&workspace_input,bw,bh);
         let unobscured=widget_input && !z.iter().rev().any(|&wi|{
             let w=&wins[wi];w.alive && !w.minimized && w.ws==current_ws &&
-                !effects.covers(w.pid,animation_now) &&
+                !effects.covers(w.shell_id(),animation_now) &&
                 window_painter::accepts_point(&effects,w,animation_now,&theme,&fx,wx,wy,false)
         });
         let widget_hit=if unobscured {desktop_widgets.hit(wx,wy,&fx,skin.glass_material())}else{None};
@@ -1004,7 +1004,7 @@ fn run_desktop_session(
             while zi > 0 {
                 zi -= 1;
                 let wi = z[zi];
-                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].pid,animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, true) {
+                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].shell_id(),animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, true) {
                     z.retain(|&i| i != wi);
                     z.push(wi);
                     sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,false);
@@ -1110,14 +1110,14 @@ fn run_desktop_session(
             while zi > 0 {
                 zi -= 1;
                 let wi = z[zi];
-                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].pid,animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, false) {
+                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].shell_id(),animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, false) {
                     hit = Some(wi);
                     break;
                 }
             }
             if let Some(wi)=hit {
                 let visual=effects.input_geometry(&wins[wi],animation_now);
-                effects.cancel_geometry(wins[wi].pid);
+                effects.cancel_geometry(wins[wi].shell_id());
                 if (visual.sw,visual.sh)!=(wins[wi].sw,wins[wi].sh){wins[wi].desired_size=Some((visual.sw,visual.sh));reconfigure_client(server,clients,wins[wi].pid,visual.sw as u32,visual.sh as u32,1);}
                 wins[wi].cx=visual.cx;wins[wi].cy=visual.cy;wins[wi].sw=visual.sw;wins[wi].sh=visual.sh;
                 // Raise: move wi to the top of the z-order.
@@ -1141,7 +1141,7 @@ fn run_desktop_session(
                     effects.minimize(&wins[wi],&back,bw,bh,target,animation_now,anim_duration_ms,
                         &window_effects::PaintStyle{visuals:&skin,theme:&theme,layout:&ly,effects:&fx,font:font.as_ref(),apps:&apps});
                     if let Some(name)=policy.for_app(apps.apps.get(wins[wi].app as usize).map(|a|a.id.as_str()).unwrap_or("")).animation {
-                        let (effect,easing)=window_effects::preset(&name,wins[wi].outer(),target);effects.configure(wins[wi].pid,effect,anim_duration_ms,easing,animation_now);
+                        let (effect,easing)=window_effects::preset(&name,wins[wi].outer(),target);effects.configure(wins[wi].shell_id(),effect,anim_duration_ms,easing,animation_now);
                     }
                     wins[wi].minimized = true;
                     drag = None;
@@ -1187,7 +1187,7 @@ fn run_desktop_session(
                     // pointer input, application grabs and edges are untouched.
                     if scripts.enabled&&!scripts.events.as_str().is_empty(){
                         if let Some(direction)=capture.gesture((wx,wy)){
-                            let event=lua_policy::Event{name:"gesture",window_id:wins[wi].pid,target:direction};
+                            let event=lua_policy::Event{name:"gesture",window_id:wins[wi].shell_id(),target:direction};
                             if let Err(e)=event_engine.submit(event){libdunit::println(&alloc::format!("gui_server: Lua gesture rejected {e}"));}
                         }
                     }
@@ -1210,7 +1210,7 @@ fn run_desktop_session(
             while zi > 0 {
                 zi -= 1;
                 let wi = z[zi];
-                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].pid,animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, true) {
+                if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].shell_id(),animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, true) {
                     c = Some(wi);
                     break;
                 }
@@ -1454,7 +1454,7 @@ fn run_desktop_session(
         }
         if scripts.enabled && !scripts.events.as_str().is_empty() {
             for win in &wins {
-                let old=observed.iter().find(|old|old.0==win.pid);
+                let old=observed.iter().find(|old|old.0==win.shell_id());
                 let name=match old {
                     None if win.alive=>Some("window_open"),
                     Some(old) if !old.1&&win.alive=>Some("window_open"),
@@ -1463,11 +1463,11 @@ fn run_desktop_session(
                     Some(old) if old.3!=WinState::Maximized&&win.state==WinState::Maximized=>Some("window_maximize"),
                     Some(old) if old.3==WinState::Maximized&&win.state!=WinState::Maximized=>Some("window_restore"),_=>None,
                 };
-                if let Some(name)=name {let _=event_engine.submit(lua_policy::Event{name,window_id:win.pid,target:win.app as u32+1});}
+                if let Some(name)=name {let _=event_engine.submit(lua_policy::Event{name,window_id:win.shell_id(),target:win.app as u32+1});}
             }
-            for old in &observed {if old.1&&!wins.iter().any(|w|w.pid==old.0){let _=event_engine.submit(lua_policy::Event{name:"window_close",window_id:old.0,target:0});}}
-            let focus=focused.map(|i|wins[i].pid);
-            if focus!=observed_focus {if let Some(pid)=focus {let _=event_engine.submit(lua_policy::Event{name:"window_focus",window_id:pid,target:wins.iter().find(|w|w.pid==pid).map_or(0,|w|w.app as u32+1)});}}
+            for old in &observed {if old.1&&!wins.iter().any(|w|w.shell_id()==old.0){let _=event_engine.submit(lua_policy::Event{name:"window_close",window_id:old.0,target:0});}}
+            let focus=focused.map(|i|wins[i].shell_id());
+            if focus!=observed_focus {if let Some(window_id)=focus {let _=event_engine.submit(lua_policy::Event{name:"window_focus",window_id,target:wins.iter().find(|w|w.shell_id()==window_id).map_or(0,|w|w.app as u32+1)});}}
             if current_ws!=observed_ws {let _=event_engine.submit(lua_policy::Event{name:"workspace_change",window_id:0,target:current_ws as u32});}
             if menu_open!=observed_menu {let _=event_engine.submit(lua_policy::Event{name:if menu_open{"launcher_open"}else{"launcher_close"},window_id:0,target:0});}
             let hover=shell.event_target(mx,my);
@@ -1479,7 +1479,7 @@ fn run_desktop_session(
                     let _=event_engine.submit(lua_policy::Event{name:"widget_update",window_id:0,target});
                 }
             }
-            observed.clear();observed.extend(wins.iter().map(|w|(w.pid,w.alive,w.minimized,w.state)));
+            observed.clear();observed.extend(wins.iter().map(|w|(w.shell_id(),w.alive,w.minimized,w.state)));
             observed_ws=current_ws;observed_focus=focus;observed_menu=menu_open;
         }
         match event_engine.poll(&scripts,scripts.events.as_str(),|next,event|desktop_actions::lua_snapshot(next,event,&wins,&z,current_ws,&apps,&desktop_actions::GeometryContext{bounds:desktop_actions::geometry_bounds(bw,bh,&ins),minimum:&min_cache,captured:drag.map(Capture::window)})) {
@@ -1507,7 +1507,7 @@ fn run_desktop_session(
                 for command in commands {desktop_actions::run_lua(command,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});}
                 for mut action in actions {
                 if !fx.anim||animation_clock.is_none(){action.duration_ms=0;}
-                if action.window_id==0 || clients.iter().any(|c| c.pid==action.window_id && c.surface_suspended) {
+                if action.window_id==0 || clients.iter().any(|c| c.window_id.is_some_and(|id| id.get()==action.window_id) && c.surface_suspended) {
                     continue;
                 }
 
@@ -1518,14 +1518,14 @@ fn run_desktop_session(
                         lua_policy::Effect::Genie=>animation::Effect::Genie(window_effects::target_edge(source,target))};
                     effects.configure(action.window_id,effect,action.duration_ms,easing,animation_now);
                 }}
-                if let Some(win)=wins.iter_mut().find(|w|w.pid==action.window_id) {
-                    if let Some(property)=action.property{if property==lua_policy::Property::Opacity{win.born=animation_now.saturating_sub(anim_duration_ms as u64);}effects.scalar(win.pid,property,animation_now,action.duration_ms,action.from,action.to,easing);}
+                if let Some(win)=wins.iter_mut().find(|w|w.shell_id()==action.window_id) {
+                    if let Some(property)=action.property{if property==lua_policy::Property::Opacity{win.born=animation_now.saturating_sub(anim_duration_ms as u64);}effects.scalar(win.shell_id(),property,animation_now,action.duration_ms,action.from,action.to,easing);}
                     else {
                         let target=shell.app_target(win.app as usize,&apps).unwrap_or((bw as i32/2,bh as i32-1,1,1));
                         let effect=match action.effect {lua_policy::Effect::Fade=>animation::Effect::Fade,lua_policy::Effect::Slide=>animation::Effect::Slide,
                             lua_policy::Effect::Scale=>animation::Effect::Scale,lua_policy::Effect::Spring=>animation::Effect::Spring,
                             lua_policy::Effect::Genie=>animation::Effect::Genie(window_effects::target_edge(win.outer(),target))};
-                        if !effects.configure(win.pid,effect,action.duration_ms,easing,animation_now) {
+                        if !effects.configure(win.shell_id(),effect,action.duration_ms,easing,animation_now) {
                             effects.start(win,&back,bw,bh,target,animation_now,action.duration_ms,effect,easing,false,
                                 &window_effects::PaintStyle{visuals:&skin,theme:&theme,layout:&ly,effects:&fx,font:font.as_ref(),apps:&apps});
                         }
@@ -1562,7 +1562,7 @@ fn run_desktop_session(
                         .rects
                         .iter()
                         .zip(ids)
-                        .all(|(r, pid)| wins.iter().find(|w| w.pid == *pid && w.alive)
+                        .all(|(r, window_id)| wins.iter().find(|w| w.shell_id() == *window_id && w.alive)
                             .is_some_and(|w| {
                                 let minimum = window_minimum(w, &skin, &policy, &apps);
                                 r.w >= minimum.0 + ly.border * 2
@@ -1570,12 +1570,12 @@ fn run_desktop_session(
                             }));
                     if fits {
                         lua_expected.clear();
-                        for (pid, rect) in ids.iter().zip(&layout_policy.rects) {
-                            if let Some(win) = wins.iter_mut().find(|w| w.pid == *pid && w.alive) {
+                        for (window_id, rect) in ids.iter().zip(&layout_policy.rects) {
+                            if let Some(win) = wins.iter_mut().find(|w| w.shell_id() == *window_id && w.alive) {
                                 if win.state == WinState::Floating {
                                     win.restore = Some((win.cx, win.cy, win.sw, win.sh));
                                 }
-                                lua_expected.push((win.pid, (rect.w - ly.border * 2) as u32,
+                                lua_expected.push((win.shell_id(), (rect.w - ly.border * 2) as u32,
                                     (rect.h - ly.title_h - ly.border * 2) as u32));
                                 win.state = WinState::Tiled;
                                 let target = (ins.left + rect.x + ly.border,
@@ -1622,7 +1622,7 @@ fn run_desktop_session(
             lua_expected.clear();
             lua_ease_out = false;
             let mut restored = 0usize;
-            for win in wins.iter_mut().filter(|w|w.alive&&!w.minimized&&w.ws==current_ws&&lua_requests.owns_failure(w.pid,w.ws)){
+            for win in wins.iter_mut().filter(|w|w.alive&&!w.minimized&&w.ws==current_ws&&lua_requests.owns_failure(w.shell_id(),w.ws)){
                 if win.state == WinState::Tiled {
                     win.motion = None;
                     set_window_state(server, clients, win, WinState::Floating,
@@ -1650,8 +1650,8 @@ fn run_desktop_session(
             }
         }
 
-        if !lua_expected.is_empty() && lua_expected.iter().all(|(pid, width, height)|
-            clients.iter().any(|c| c.pid == *pid && c.surf_w == *width && c.surf_h == *height)) {
+        if !lua_expected.is_empty() && lua_expected.iter().all(|(window_id, width, height)|
+            clients.iter().any(|c| c.window_id.is_some_and(|id| id.get()==*window_id) && c.surf_w == *width && c.surf_h == *height)) {
             libdunit::println(&alloc::format!("gui_server: Lua geometry committed windows={}", lua_expected.len()));
             lua_expected.clear();
         }
@@ -1713,7 +1713,7 @@ fn run_desktop_session(
                 && !shell.commands_open() && !shell.contains(mx,my) && transfers.active().is_none() {
                 z.iter().rev().copied().find(|&wi| {
                     wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized
-                    && !effects.covers(wins[wi].pid,animation_now)
+                    && !effects.covers(wins[wi].shell_id(),animation_now)
                     && window_painter::accepts_point(&effects,&wins[wi],animation_now,&theme,&fx,wx,wy,false)
                 }).and_then(|wi| {
                     let win=&wins[wi];

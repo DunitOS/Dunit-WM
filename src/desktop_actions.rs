@@ -164,7 +164,7 @@ pub fn run(action: settings::policy::Action, c: &mut Context) {
                     {
                         let (effect, easing) = window_effects::preset(&name, w.outer(), target);
                         c.effects
-                            .configure(w.pid, effect, c.duration, easing, c.now);
+                            .configure(w.shell_id(), effect, c.duration, easing, c.now);
                     }
                     w.minimized = true;
                     libdunit::println(&alloc::format!("gui_server: minimized pid={}", w.pid));
@@ -219,33 +219,33 @@ pub fn lua_snapshot(next:&mut u32,event:lua_policy::Event,wins:&[Win],z:&[usize]
         if view.grants.len()==32{return Err("too many windows in snapshot");}
         let token=(*next).checked_add(1).filter(|v|*v<=i32::MAX as u32).ok_or("window token limit")?;*next=token;
         let id=apps.apps.get(w.app as usize).map(|a|a.id.as_str()).filter(|id|id.len()<=64).unwrap_or("@");
-        let flags=u8::from(view.grants.is_empty())|(u8::from(w.lua_floating)<<1)|(u8::from(event.window_id==w.pid)<<2)|(u8::from(w.state==WinState::Maximized)<<3);
+        let flags=u8::from(view.grants.is_empty())|(u8::from(w.lua_floating)<<1)|(u8::from(event.window_id==w.shell_id())<<2)|(u8::from(w.state==WinState::Maximized)<<3);
         let (x,y,width,height)=w.outer();
         let (mw,mh)=geometry.limits(w,i).minimum;
         writeln!(&mut view.input,"VIEW {token} {id} {flags} {x} {y} {width} {height} {mw} {mh}").map_err(|_|"snapshot encode")?;
-        view.grants.push(Grant{token,pid:w.pid,born:w.born,workspace:ws,geometry:(x,y,width,height)});
+        view.grants.push(Grant{token,window_id:w.shell_id(),born:w.born,workspace:ws,geometry:(x,y,width,height)});
     }Ok(view)
 }
 pub enum LuaAction {Desktop(settings::policy::Action),Window(lua_policy::windows::Grant,lua_policy::windows::Op)}
 pub fn prepare_lua_actions(commands:&[String],grants:&[lua_policy::windows::Grant],wins:&[Win],ws:usize,apps:&Applications,geometry:&GeometryContext<'_>)
     ->Result<Vec<LuaAction>,&'static str>{
     if commands.iter().any(|s|s.starts_with("window:")){
-        let live=|g:lua_policy::windows::Grant|wins.iter().any(|w|g.matches(w.pid,w.born,w.ws,ws,w.alive&&!w.minimized));
+        let live=|g:lua_policy::windows::Grant|wins.iter().any(|w|g.matches(w.shell_id(),w.born,w.ws,ws,w.alive&&!w.minimized));
         let plan=lua_policy::windows::authorize(commands,grants,apps.workspaces,live)?;
-        lua_policy::windows::authorize_geometry(&plan,|g|wins.iter().enumerate().find(|(_,w)|g.matches(w.pid,w.born,w.ws,ws,w.alive&&!w.minimized)).map(|(i,w)|geometry.limits(w,i)))?;
+        lua_policy::windows::authorize_geometry(&plan,|g|wins.iter().enumerate().find(|(_,w)|g.matches(w.shell_id(),w.born,w.ws,ws,w.alive&&!w.minimized)).map(|(i,w)|geometry.limits(w,i)))?;
         return Ok(plan.into_iter().map(|(g,op)|LuaAction::Window(g,op)).collect());
     }commands.iter().map(|s|settings::policy::action(s,apps).map(LuaAction::Desktop)).collect()
 }
 pub fn geometry_animations_conflict(commands:&[LuaAction],animations:&[lua_policy::Animation])->bool{
     commands.iter().any(|cmd|match cmd{
-        LuaAction::Window(grant,lua_policy::windows::Op::Geometry(_))=>lua_policy::geometry_animation_conflicts(grant.pid,animations),
+        LuaAction::Window(grant,lua_policy::windows::Op::Geometry(_))=>lua_policy::geometry_animation_conflicts(grant.window_id,animations),
         _=>false,
     })
 }
 pub fn run_lua(action:LuaAction,c:&mut Context){
     use lua_policy::windows::Op;
     let (grant,op)=match action{LuaAction::Desktop(a)=>return run(a,c),LuaAction::Window(g,op)=>(g,op)};
-    let Some(i)=c.wins.iter().position(|w|grant.matches(w.pid,w.born,w.ws,*c.ws,w.alive&&!w.minimized))else{return;};
+    let Some(i)=c.wins.iter().position(|w|grant.matches(w.shell_id(),w.born,w.ws,*c.ws,w.alive&&!w.minimized))else{return;};
     match op{
         Op::Focus=>raise_window(c.z,i),
         Op::Move(ws)=>move_workspace(c,Some(i),ws),
@@ -253,7 +253,7 @@ pub fn run_lua(action:LuaAction,c:&mut Context){
             // The entire command batch has already validated exact outer geometry,
             // live identity, active pointer ownership and current window minima.
             let w=&mut c.wins[i];w.motion=None;
-            if c.effects.cancel_geometry(w.pid){
+            if c.effects.cancel_geometry(w.shell_id()){
                 libdunit::println("gui_server: Lua geometry cancelled prior window animation");
             }
             let target=(x+w.border,y+w.title_h+w.border,width-2*w.border,height-w.title_h-2*w.border);
@@ -287,7 +287,7 @@ impl LayoutInputs{
     pub fn read(&mut self,wins:&[Win],ws:usize,bw:usize,bh:usize,ins:&Insets,cache:&Minima,ly:&Layout){
         self.ids.clear();self.minima.clear();
         for w in wins.iter().filter(|w|w.alive&&!w.minimized&&w.ws==ws&&!w.lua_floating&&w.state!=WinState::Maximized){
-            self.ids.push(w.pid);let(mw,mh)=cache.known.get(w.app as usize).copied().unwrap_or(cache.other);
+            self.ids.push(w.shell_id());let(mw,mh)=cache.known.get(w.app as usize).copied().unwrap_or(cache.other);
             self.minima.push(((mw+ly.border*2) as u32,(mh+ly.title_h+ly.border*2) as u32));
         }
         self.width=(bw as i32-ins.left-ins.right).max(1) as u32;self.height=(bh as i32-ins.top-ins.bottom).max(1) as u32;

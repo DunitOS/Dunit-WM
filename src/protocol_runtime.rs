@@ -579,6 +579,11 @@ impl ClientState {
         self.window_id
     }
 
+    pub(super) fn owns_window(&self, win: &Win) -> bool {
+        self.window_id == Some(win.id) && win.surface.is_some()
+            && self.surface_key() == win.surface && !self.surface_lost
+    }
+
     pub(super) fn surface_key(&self) -> Option<crate::surface_image::SurfaceKey> {
         crate::surface_image::SurfaceKey::new(self.conn,self.surface)
     }

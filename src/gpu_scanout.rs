@@ -198,7 +198,7 @@ impl Scanout {
         let w = &wins[wi];
         let (v, _, shape) = window_effects.visual(w, now, theme, effects);
         let alpha = (crate::animation::progress(now, w.born, duration, false)
-            * window_effects.alpha(w.pid, now)
+            * window_effects.alpha(w.shell_id(), now)
             / 255
             * w.opacity as u32
             / 255) as i32;
@@ -218,7 +218,7 @@ impl Scanout {
             self.exit_direct(damage_cache);
             return false;
         }
-        let Some(client) = clients.iter().find(|c| c.pid == w.pid) else {
+        let Some(client) = clients.iter().find(|c| c.owns_window(w)) else {
             self.exit_direct(damage_cache);
             return false;
         };

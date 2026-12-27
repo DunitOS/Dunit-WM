@@ -13,9 +13,9 @@ struct Applications;
 #[derive(Clone, Copy, Default)]
 struct Effects { blur:bool,blur_radius:i32,shadow:i32,corner_radius:i32 }
 #[derive(Clone)]
-struct Win { pid:u32,cx:i32,cy:i32,sw:i32,sh:i32,border:i32,title_h:i32,opacity:u8,
+struct Win { pid:u32,id:u32,cx:i32,cy:i32,sw:i32,sh:i32,border:i32,title_h:i32,opacity:u8,
     alive:bool,minimized:bool,ws:usize,buf_ptr:*const u8,buf_size:usize,surface_w:i32,surface_h:i32 }
-impl Win { fn outer(&self)->(i32,i32,i32,i32){(self.cx-self.border,self.cy-self.border-self.title_h,
+impl Win { fn shell_id(&self)->u32 {self.id} fn outer(&self)->(i32,i32,i32,i32){(self.cx-self.border,self.cy-self.border-self.title_h,
     self.sw+2*self.border,self.sh+2*self.border+self.title_h)} }
 fn blend_pixel(back:&mut[u32],bw:usize,bh:usize,x:i32,y:i32,pixel:u32){
     if x>=0 && y>=0 && (x as usize)<bw && (y as usize)<bh {back[y as usize*bw+x as usize]=pixel;}
@@ -41,13 +41,13 @@ fn properties_compose_independent_of_submission_order_and_commit_once(){
     let unit=animation::UNIT as i64;
     for (property,from,to) in [(TranslationX,0,5),(Scale,unit,unit*2),(X,10,20),(Width,2,4),
         (Y,10,30),(TranslationY,0,-3),(Height,2,6)] {
-        assert!(f.scalar(w.pid,property,10,100,from,to,animation::Easing::linear()));
+        assert!(f.scalar(w.id,property,10,100,from,to,animation::Easing::linear()));
     }
     assert!(f.animating(109));
     assert!(!f.animating(110));
     assert!(f.take_geometry_commits(&[w.clone()],109).is_empty());
     let commits=f.take_geometry_commits(&[w.clone()],110);
-    assert_eq!(commits,alloc::vec![window_effects::GeometryCommit{pid:1,cx:25,cy:27,width:8,height:12}]);
+    assert_eq!(commits,alloc::vec![window_effects::GeometryCommit{window_id:1,cx:25,cy:27,width:8,height:12}]);
     assert!(f.take_geometry_commits(&[w.clone()],111).is_empty());
     let mut changed=w; changed.cx=25;changed.cy=27;changed.sw=8;changed.sh=12;
     let (visual,_,_)=f.visual(&changed,111,&Theme::default(),&Effects::default());
@@ -72,18 +72,18 @@ fn explicit_geometry_cancellation_drains_only_its_prior_geometry_tracks(){
     use lua_policy::Property::*;
     let mut effects=window_effects::Effects::new();
     let w=window();
-    let mut other=w.clone();other.pid=w.pid+1;
+    let mut other=w.clone();other.id=w.id+1;
     let unit=animation::UNIT as i64;
-    assert!(effects.scalar(w.pid,X,10,500,40,90,animation::Easing::linear()));
-    assert!(effects.scalar(w.pid,Width,10,500,5,50,animation::Easing::linear()));
-    assert!(effects.scalar(w.pid,Scale,10,500,unit,2*unit,animation::Easing::linear()));
-    assert!(effects.scalar(w.pid,Opacity,10,500,unit,unit/2,animation::Easing::linear()));
-    assert!(effects.scalar(other.pid,TranslationY,10,500,0,9,animation::Easing::linear()));
-    assert!(effects.cancel_geometry(w.pid));
-    assert!(!effects.cancel_geometry(w.pid));
+    assert!(effects.scalar(w.id,X,10,500,40,90,animation::Easing::linear()));
+    assert!(effects.scalar(w.id,Width,10,500,5,50,animation::Easing::linear()));
+    assert!(effects.scalar(w.id,Scale,10,500,unit,2*unit,animation::Easing::linear()));
+    assert!(effects.scalar(w.id,Opacity,10,500,unit,unit/2,animation::Easing::linear()));
+    assert!(effects.scalar(other.id,TranslationY,10,500,0,9,animation::Easing::linear()));
+    assert!(effects.cancel_geometry(w.id));
+    assert!(!effects.cancel_geometry(w.id));
     let commits=effects.take_geometry_commits(&[w.clone(),other.clone()],511);
-    assert_eq!(commits.len(),1);assert_eq!(commits[0].pid,other.pid);
-    assert_eq!(effects.alpha(w.pid,511),127);
+    assert_eq!(commits.len(),1);assert_eq!(commits[0].window_id,other.id);
+    assert_eq!(effects.alpha(w.id,511),127);
 }
 #[test]
 fn snapshots_survive_client_buffer_retirement_and_reverse(){
@@ -119,7 +119,7 @@ fn unmap_discards_only_its_snapshot_and_geometry_style_tracks() {
     let mut w = window();
     w.buf_ptr = pixels.as_ptr() as *const u8; w.buf_size = 16;
     let mut other = w.clone();
-    other.pid = 2; other.cx = 8; other.buf_ptr = other_pixels.as_ptr() as *const u8;
+    other.id = 2; other.cx = 8; other.buf_ptr = other_pixels.as_ptr() as *const u8;
     let theme = Theme::default(); let fx = Effects::default();
     let style = window_effects::PaintStyle {
         visuals: &skin(), theme: &theme, layout: &Layout, effects: &fx,
@@ -129,19 +129,19 @@ fn unmap_discards_only_its_snapshot_and_geometry_style_tracks() {
     for win in [&w, &other] {
         effects.start(win, &[], 0, 0, win.outer(), 0, 100,
             animation::Effect::Fade, animation::Easing::linear(), true, &style);
-        assert!(effects.scalar(win.pid, Opacity, 0, 100, 65535, 32768, animation::Easing::linear()));
-        assert!(effects.scalar(win.pid, X, 0, 100, win.cx as i64, win.cx as i64 + 4, animation::Easing::linear()));
-        assert!(effects.covers(win.pid, 1));
+        assert!(effects.scalar(win.id, Opacity, 0, 100, 65535, 32768, animation::Easing::linear()));
+        assert!(effects.scalar(win.id, X, 0, 100, win.cx as i64, win.cx as i64 + 4, animation::Easing::linear()));
+        assert!(effects.covers(win.id, 1));
     }
-    effects.surface_lost(w.pid);
-    effects.surface_lost(w.pid); // retry must not affect its neighbour
-    assert!(!effects.covers(w.pid, 1));
-    assert_eq!(effects.snapshot_geometry(w.pid), None);
-    assert_eq!(effects.alpha(w.pid, 100), 255);
+    effects.surface_lost(w.id);
+    effects.surface_lost(w.id); // retry must not affect its neighbour
+    assert!(!effects.covers(w.id, 1));
+    assert_eq!(effects.snapshot_geometry(w.id), None);
+    assert_eq!(effects.alpha(w.id, 100), 255);
     assert_eq!(effects.input_geometry(&w, 100).cx, w.cx);
-    assert!(effects.covers(other.pid, 1));
-    assert!(effects.snapshot_geometry(other.pid).is_some());
-    assert_eq!(effects.alpha(other.pid, 100), 127);
+    assert!(effects.covers(other.id, 1));
+    assert!(effects.snapshot_geometry(other.id).is_some());
+    assert_eq!(effects.alpha(other.id, 100), 127);
     assert_eq!(effects.input_geometry(&other, 100).cx, other.cx + 4);
     let mut frame = [0u32; 16 * 16];
     effects.paint(&mut frame, 16, 16, 25, 0);
@@ -171,7 +171,7 @@ fn directional_targets_use_wide_arithmetic(){
     assert_eq!(window_effects::target_edge((i32::MIN,0,1,1),(i32::MAX,0,1,1)),animation::Edge::Right);
     assert_eq!(animation::Descriptor::new(animation::Effect::Fade,42,animation::Easing::linear()).unwrap().duration_ms(),42);
 }
-fn window()->Win {Win{pid:1,cx:0,cy:0,sw:2,sh:2,border:0,title_h:0,opacity:255,alive:true,minimized:false,ws:0,
+fn window()->Win {Win{pid:17,id:1,cx:0,cy:0,sw:2,sh:2,border:0,title_h:0,opacity:255,alive:true,minimized:false,ws:0,
     buf_ptr:core::ptr::null(),buf_size:0,surface_w:2,surface_h:2}}
 
 fn skin() -> dunit_style::shell::Visuals {

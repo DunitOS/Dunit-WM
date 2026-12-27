@@ -6,7 +6,8 @@ use animation::{Descriptor, Easing, Edge as MotionEdge, Effect, GenieMap, Rect, 
 const MAX_SNAPSHOT_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_SCALARS: usize = 768;
 struct Snapshot {
-    pid: u32,
+    window_id: u32,
+    report_pid: u32,
     workspace: usize,
     reported: bool,
     source: Rect,
@@ -26,7 +27,7 @@ impl Snapshot {
 }
 
 struct Scalar {
-    pid: u32,
+    window_id: u32,
     property: lua_policy::Property,
     start: u64,
     duration: u32,
@@ -86,7 +87,7 @@ pub struct PaintStyle<'a> {
 /// dimensions. Taking a commit drains its geometry tracks exactly once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeometryCommit {
-    pub pid: u32,
+    pub window_id: u32,
     pub cx: i32,
     pub cy: i32,
     pub width: i32,
@@ -114,32 +115,32 @@ impl Effects {
                 || (s.timeline.minimizing()
                     && wins
                         .iter()
-                        .any(|w| w.pid == s.pid && w.alive && w.minimized))
+                        .any(|w| w.shell_id() == s.window_id && w.alive && w.minimized))
         });
         self.alpha
-            .retain(|a| wins.iter().any(|w| w.pid == a.pid && w.alive));
+            .retain(|a| wins.iter().any(|w| w.shell_id() == a.window_id && w.alive));
     }
     /// Unlike a user close animation, an explicitly unmapped protocol
     /// surface has no drawable snapshot or running visual track.
-    pub fn surface_lost(&mut self, pid: u32) {
-        self.snapshots.retain(|snapshot| snapshot.pid != pid);
-        self.alpha.retain(|track| track.pid != pid);
+    pub fn surface_lost(&mut self, window_id: u32) {
+        self.snapshots.retain(|snapshot| snapshot.window_id != window_id);
+        self.alpha.retain(|track| track.window_id != window_id);
     }
     pub fn clear(&mut self) {
         self.snapshots.clear();
         self.alpha.clear();
     }
-    pub fn alpha(&self, pid: u32, now: u64) -> u32 {
+    pub fn alpha(&self, window_id: u32, now: u64) -> u32 {
         self.alpha
             .iter()
-            .find(|a| a.pid == pid && a.property == lua_policy::Property::Opacity)
+            .find(|a| a.window_id == window_id && a.property == lua_policy::Property::Opacity)
             .map_or(255, |a| {
                 (a.value(now) * 255 / animation::UNIT as i64).clamp(0, 255) as u32
             })
     }
     pub fn scalar(
         &mut self,
-        pid: u32,
+        window_id: u32,
         property: lua_policy::Property,
         now: u64,
         duration: u32,
@@ -153,14 +154,14 @@ impl Effects {
         let existing = self
             .alpha
             .iter()
-            .position(|a| a.pid == pid && a.property == property);
+            .position(|a| a.window_id == window_id && a.property == property);
         if let Some(index) = existing {
             self.alpha.remove(index);
         } else if self.alpha.len() >= MAX_SCALARS {
             return false;
         }
         self.alpha.push(Scalar {
-            pid,
+            window_id,
             property,
             start: now,
             duration,
@@ -176,7 +177,7 @@ impl Effects {
         let mut ty = 0;
         let mut scale = animation::UNIT as i64;
         use lua_policy::Property::*;
-        for scalar in self.alpha.iter().filter(|s| s.pid == w.pid) {
+        for scalar in self.alpha.iter().filter(|s| s.window_id == w.shell_id()) {
             let value = scalar.value(now);
             match scalar.property {
                 X => v.cx = value.clamp(-16384, 16384) as i32,
@@ -198,9 +199,9 @@ impl Effects {
     pub fn input_geometry(&self, w: &Win, now: u64) -> Win {
         self.geometry(w, now)
     }
-    pub fn cancel_geometry(&mut self, pid: u32) -> bool {
+    pub fn cancel_geometry(&mut self, window_id: u32) -> bool {
         let before=self.alpha.len();
-        self.alpha.retain(|s|s.pid!=pid||!geometry_property(&s.property));
+        self.alpha.retain(|s|s.window_id!=window_id||!geometry_property(&s.property));
         self.alpha.len()!=before
     }
     pub fn take_geometry_commits(&mut self, wins: &[Win], now: u64) -> Vec<GeometryCommit> {
@@ -210,7 +211,7 @@ impl Effects {
             let done = self
                 .alpha
                 .iter()
-                .filter(|s| s.pid == w.pid && geometry_property(&s.property))
+                .filter(|s| s.window_id == w.shell_id() && geometry_property(&s.property))
                 .all(|s| {
                     found = true;
                     s.finished(now)
@@ -218,7 +219,7 @@ impl Effects {
             if found && done {
                 let v = self.geometry(w, now);
                 commits.push(GeometryCommit {
-                    pid: w.pid,
+                    window_id: w.shell_id(),
                     cx: v.cx,
                     cy: v.cy,
                     width: v.sw,
@@ -227,7 +228,7 @@ impl Effects {
             }
         }
         self.alpha
-            .retain(|s| !geometry_property(&s.property) || !commits.iter().any(|c| c.pid == s.pid));
+            .retain(|s| !geometry_property(&s.property) || !commits.iter().any(|c| c.window_id == s.window_id));
         commits
     }
     pub fn visual(
@@ -241,7 +242,7 @@ impl Effects {
         let mut t = *theme;
         let mut f = *fx;
         use lua_policy::Property::*;
-        for scalar in self.alpha.iter().filter(|s| s.pid == w.pid) {
+        for scalar in self.alpha.iter().filter(|s| s.window_id == w.shell_id()) {
             let value = scalar.value(now);
             match scalar.property {
                 Blur => {
@@ -266,7 +267,7 @@ impl Effects {
     /// effect from the current client surface rather than silently dropping it.
     pub fn configure(
         &mut self,
-        pid: u32,
+        window_id: u32,
         effect: Effect,
         duration: u32,
         easing: Easing,
@@ -275,7 +276,7 @@ impl Effects {
         let Ok(descriptor) = Descriptor::new(effect, duration, easing) else {
             return false;
         };
-        if let Some(s) = self.snapshots.iter_mut().find(|s| s.pid == pid) {
+        if let Some(s) = self.snapshots.iter_mut().find(|s| s.window_id == window_id) {
             s.descriptor = descriptor;
             s.redirect(now, s.timeline.minimizing(), descriptor.duration_ms());
             true
@@ -283,15 +284,15 @@ impl Effects {
             false
         }
     }
-    pub fn covers(&self, pid: u32, now: u64) -> bool {
+    pub fn covers(&self, window_id: u32, now: u64) -> bool {
         self.snapshots
             .iter()
-            .any(|s| s.pid == pid && !s.timeline.finished(now))
+            .any(|s| s.window_id == window_id && !s.timeline.finished(now))
     }
     /// Closed clients may already have left the live window list when their Lua
     /// response arrives. Their detached snapshot still supplies both endpoints.
-    pub fn snapshot_geometry(&self, pid: u32) -> Option<(Geometry, Geometry)> {
-        self.snapshots.iter().find(|s| s.pid == pid).map(|s| {
+    pub fn snapshot_geometry(&self, window_id: u32) -> Option<(Geometry, Geometry)> {
+        self.snapshots.iter().find(|s| s.window_id == window_id).map(|s| {
             (
                 (s.source.x, s.source.y, s.source.width, s.source.height),
                 (s.target.x, s.target.y, s.target.width, s.target.height),
@@ -302,7 +303,7 @@ impl Effects {
         if duration > animation::MAX_DURATION_MS {
             return;
         }
-        if let Some(s) = self.snapshots.iter_mut().find(|s| s.pid == w.pid) {
+        if let Some(s) = self.snapshots.iter_mut().find(|s| s.window_id == w.shell_id()) {
             s.redirect(now, false, duration);
         }
     }
@@ -348,7 +349,7 @@ impl Effects {
         let Ok(descriptor) = Descriptor::new(effect, duration, easing) else {
             return;
         };
-        if let Some(s) = self.snapshots.iter_mut().find(|s| s.pid == w.pid) {
+        if let Some(s) = self.snapshots.iter_mut().find(|s| s.window_id == w.shell_id()) {
             s.descriptor = descriptor;
             s.redirect(now, minimizing, duration);
             return;
@@ -387,7 +388,7 @@ impl Effects {
         let mut logged = true;
         let mut blur_a = Vec::new();
         let mut blur_b = Vec::new();
-        let alpha = (self.alpha(w.pid, now) * w.opacity as u32 / 255) as i32;
+        let alpha = (self.alpha(w.shell_id(), now) * w.opacity as u32 / 255) as i32;
         let mut snapshot_effects = *style.effects;
         snapshot_effects.blur = false;
         window_painter::paint(
@@ -414,7 +415,8 @@ impl Effects {
             return;
         };
         self.snapshots.push(Snapshot {
-            pid: w.pid,
+            window_id: w.shell_id(),
+            report_pid: w.pid,
             reported: false,
             workspace: w.ws,
             source,
@@ -478,7 +480,7 @@ impl Effects {
                 }
             }
             if genie.is_some() && painted > 0 && !s.reported {
-                report_genie(s.pid, painted);
+                report_genie(s.report_pid, painted);
                 s.reported = true;
             }
         }

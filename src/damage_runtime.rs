@@ -5,7 +5,8 @@ use crate::damage_plan::{self as plan, Rect, Surface, Update};
 
 #[derive(PartialEq, Eq)]
 struct VisualKey {
-    pid: u32,
+    window_id: u32,
+    surface: Option<crate::surface_image::SurfaceKey>,
     app: u8,
     alive: bool,
     minimized: bool,
@@ -205,7 +206,7 @@ impl Cache {
         for w in c.wins {
             let (v, t, fx) = c.window_effects.visual(w, c.now, c.theme, c.effects);
             let alpha = (animation::progress(c.now, w.born, c.duration, false)
-                * c.window_effects.alpha(w.pid, c.now)
+                * c.window_effects.alpha(w.shell_id(), c.now)
                 / 255
                 * w.opacity as u32
                 / 255) as i32;
@@ -220,13 +221,14 @@ impl Cache {
             {
                 for role in 0..3u8 {
                     if in_rect(v.control_rect(role as i32, c.skin), c.logical_mouse.0, c.logical_mouse.1) {
-                        title_hover = Some((w.pid, role));
+                        title_hover = Some((w.shell_id(), role));
                         break;
                     }
                 }
             }
             wins.push(VisualKey {
-                pid: w.pid,
+                window_id: w.shell_id(),
+                surface: w.surface,
                 app: w.app,
                 alive: w.alive,
                 minimized: w.minimized,
@@ -298,7 +300,7 @@ impl Cache {
                 height: w.surface_h.max(0) as u32,
                 opaque: !(v.effects.round_window_content && v.effects.corner_radius > 0) && w.format == FORMAT_XRGB8888 && v.alpha == 255 && valid_image,
             };
-            if let Some(client) = clients.iter().find(|client| client.pid == w.pid) {
+            if let Some(client) = clients.iter().find(|client| client.owns_window(w)) {
                 if client.buffers.surface.frame.is_some_and(|f| f.damage.continuous) {
                     stable = false;
                 }

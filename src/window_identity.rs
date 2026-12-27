@@ -13,7 +13,8 @@ impl IdSource {
         // stable toolchains as well as the pinned nightly.
         let mut last = self.0.load(Ordering::Relaxed);
         loop {
-            let next = last.checked_add(1)?;
+            // Lua's existing numeric window capability domain uses positive i32.
+            let next = last.checked_add(1).filter(|id| *id <= i32::MAX as u32)?;
             match self.0.compare_exchange_weak(last,next,Ordering::Relaxed,Ordering::Relaxed) {
                 Ok(_) => return Some(WindowId(next)),
                 Err(actual) => last = actual,
@@ -23,6 +24,7 @@ impl IdSource {
 }
 static IDS: IdSource = IdSource::new();
 impl WindowId {
+    pub(crate) fn get(self) -> u32 { self.0 }
     pub(crate) fn allocate() -> Option<Self> { IDS.allocate() }
 }
 
@@ -34,8 +36,8 @@ mod tests {
         let local = IdSource::new();
         assert_eq!(local.allocate(), Some(WindowId(1)));
         assert_eq!(local.allocate(), Some(WindowId(2)));
-        let edge = IdSource(AtomicU32::new(u32::MAX - 1));
-        assert_eq!(edge.allocate(), Some(WindowId(u32::MAX)));
+        let edge = IdSource(AtomicU32::new(i32::MAX as u32 - 1));
+        assert_eq!(edge.allocate(), Some(WindowId(i32::MAX as u32)));
         assert_eq!(edge.allocate(), None);
         assert_eq!(edge.allocate(), None);
     }
