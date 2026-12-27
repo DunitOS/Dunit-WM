@@ -33,13 +33,14 @@ pub(super) fn pump_clients(
         } else {
             None
         };
-        let idx = match clients.iter().position(|c| c.pid == sender) {
+        let idx = match clients.iter().position(|c| c.primary && c.pid == sender) {
             Some(i) => i,
             None => continue, // message from an unknown pid — ignore
         };
         dispatch_client_payload(
             server,
-            &mut clients[idx],
+            clients,
+            idx,
             &rx[..n],
             attachment,
             reload,

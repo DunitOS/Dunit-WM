@@ -107,7 +107,7 @@ impl SurfaceImage {
             old.width != frame.width || old.height != frame.height || old.format != frame.format
         });
         if self.pixels.len() != count {
-            if self.pixels.try_reserve(count.saturating_sub(self.pixels.len())).is_err() {
+            if self.pixels.try_reserve_exact(count.saturating_sub(self.pixels.len())).is_err() {
                 self.frame = None;
                 return Err("pixels reserve failed");
             }
@@ -123,6 +123,17 @@ impl SurfaceImage {
         self.key = Some(key);
         self.frame = Some(frame);
         Ok(())
+    }
+
+    /// Multi-surface rows must not hold an old surface's allocation alive.
+    /// The reference model bounds each currently mapped backing; trim the
+    /// retained CPU copy after resizing and release it entirely on unmap.
+    pub fn trim_retained(&mut self) {
+        if self.frame.is_none() {
+            self.pixels=Vec::new();
+        } else if self.pixels.capacity()>self.pixels.len() {
+            self.pixels.shrink_to_fit();
+        }
     }
 
     pub fn image(&self) -> (*const u8, usize) {

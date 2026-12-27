@@ -30,6 +30,7 @@ pub(super) fn reap(
         let mut ci = 0;
         while ci < clients.len() {
             let pid = clients[ci].pid;
+            if !clients[ci].primary { ci += 1; continue; }
             if !clients[ci].ready {
                 // A client may fail before its first surface. Observe exit
                 // without consuming a merely prepared/not-yet-run child.
@@ -57,7 +58,8 @@ pub(super) fn reap(
                 ));
             }
             transfers.disconnected(clients[ci].pid);
-            clients.remove(ci);
+            let conn=clients[ci].conn;
+            clients.retain(|c| c.conn!=conn);
             reap_windows_of(
                 pid,
                 &mut wins,
@@ -87,8 +89,9 @@ pub(super) fn reap(
 /// SDK surface recreation retains its position, stacking and window policy;
 /// never confuse a user-closed window with a temporarily suspended one.
 pub(super) fn reconcile_surfaces(
-    clients: &mut [ClientState],
-    wins: &mut [Win],
+    clients: &mut Vec<ClientState>,
+    wins: &mut Vec<Win>,
+    z: &mut Vec<usize>,
     drag: &mut Option<Capture>,
     pressed_win: &mut Option<usize>,
     input_focus: &mut Option<usize>,
@@ -157,6 +160,23 @@ pub(super) fn reconcile_surfaces(
             }
         }
     }
+    // A destroyed multi surface is not a parked legacy slot. Retire only
+    // its window and references; the owning transport remains alive.
+    for row in clients.iter_mut().filter(|row|row.destroyed) {
+        if let Some(id)=row.window_id.take() {
+            crate::desktop_navigation::reap_window_id(id,wins,z,drag,pressed_win,input_focus);
+            effects.surface_lost(id.get());
+            switcher.cancel();
+        }
+        row.win_created=false;
+        row.surface_suspended=false;
+        row.ready=false;
+        row.presented=false;
+        row.placement=None;
+        if row.primary { row.destroyed=false; }
+        reset_motion=true;
+    }
+    clients.retain(|row|!row.destroyed);
     reset_motion
 }
 
@@ -211,7 +231,7 @@ impl Environment<'_> {
                     (bh as i32 - ins.bottom - sh - ly.border).max(ins.top + ly.title_h + ly.border);
             }
             // Restore position here; the full geometry request follows window creation.
-            if let Some(g) = session_lookup(&session, &apps, clients[i].app) {
+            if let Some(g) = (clients[i].features&gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1==0).then(||session_lookup(&session,&apps,clients[i].app)).flatten() {
                 cx =
                     g.x.max(ins.left + ly.border)
                         .min((bw as i32 - ins.right - sw - ly.border).max(ins.left + ly.border));
@@ -229,7 +249,7 @@ impl Environment<'_> {
                 0,
             ));
             if clients[i].placement.is_none() {
-                if let Some(geometry) = session_lookup(&session, &apps, clients[i].app) {
+                if let Some(geometry) = (clients[i].features&gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1==0).then(||session_lookup(&session,&apps,clients[i].app)).flatten() {
                     let win = wins.last_mut().unwrap();
                     let minimum = window_minimum(win, &skin, &policy, &apps);
                     restore_floating_geometry(
@@ -371,7 +391,7 @@ impl Environment<'_> {
             }
             // Restore runtime windows through the same geometry path as startup windows.
             let placement = clients[i].placement.take();
-            let remembered = if placement.is_some() {
+            let remembered = if placement.is_some() || clients[i].features&gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1!=0 {
                 None
             } else {
                 session_lookup(&session, &apps, clients[i].app)

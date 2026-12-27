@@ -427,10 +427,97 @@ pub(super) fn send_pointer(clients: &mut [ClientState], pid: u32, kind: u8,
     send_input(clients, pid, kind, x, y, value);
 }
 
+/// Route only ordinary protocol events to their authenticated peer.
+/// No silently dropped ordinary multi events: if the IPC queue cannot
+/// accept an entire packet, retire the transport before advancing it further.
+pub(super) fn transmit_packet(server:&mut Server,conn:gui_protocol_v1::server::ConnId,pid:u32,
+    multi:bool,packet:&[u8])->bool {
+    let ok=libdunit::ipc_send(pid,packet)==packet.len() as isize;
+    if !ok && multi {server.disconnect_peer(conn);}
+    ok
+}
+pub(super) fn route_events(server:&mut Server,clients: &[ClientState], packets: Vec<(gui_protocol_v1::server::ConnId,Vec<u8>)>) {
+    for (conn,packet) in packets {
+        if let Some(peer)=clients.iter().find(|c|c.conn==conn && c.primary) {
+            if peer.multi() && server.negotiated_features(conn).is_none(){continue;}
+            transmit_packet(server,conn,peer.pid,peer.multi(),&packet);
+        }
+    }
+}
+fn emit_events(server:&mut Server, clients:&[ClientState],
+    make:impl FnOnce(&mut Server)->Vec<(gui_protocol_v1::server::ConnId,Vec<u8>)>) {
+    let packets=make(server);
+    route_events(server,clients,packets);
+}
+
+pub(super) fn send_window_pointer(server:&mut Server, clients:&mut [ClientState], win:&Win,
+    kind:u8,x:i32,y:i32,button:u8,modifiers:u8) {
+    let Some(c)=clients.iter().find(|c|c.window_id==Some(win.id) && c.surface_key()==win.surface) else {return;};
+    if !c.multi() {send_pointer(clients,win.pid,kind,x,y,button,modifiers);return;}
+    if !c.presented || !c.owns_window(win) {return;}
+    let target=(c.conn,c.surface);
+    let point=(x.saturating_mul(256),y.saturating_mul(256));
+    if kind==IN_LEAVE {
+        emit_events(server,clients,|s|s.set_pointer_focus(None,0,0));return;
+    }
+    emit_events(server,clients,|s|s.set_pointer_focus(Some(target),point.0,point.1));
+    match kind {
+        IN_MOVE=>emit_events(server,clients,|s|s.pointer_motion(point.0,point.1)),
+        IN_DOWN|IN_UP=>{
+            // The legacy button convention is 0=left and 1=right.
+            emit_events(server,clients,|s|s.pointer_motion(point.0,point.1));
+            emit_events(server,clients,|s|s.pointer_button(u32::from(button)+1,kind==IN_DOWN));
+        },
+        _=>{},
+    }
+}
+
+/// Legacy scroll keeps its historical focused-window behavior. Multi-surface
+/// scroll is delivered to the real pointer hit or the model's active grab.
+pub(super) fn send_window_scroll(server:&mut Server,clients:&mut [ClientState],
+    focused:Option<&Win>,hit:Option<(&Win,(i32,i32))>,delta:i32,modifiers:u8) {
+    if let Some((win,(x,y)))=hit {
+        if let Some(c)=clients.iter().find(|c|c.multi() && c.presented && c.owns_window(win)) {
+            emit_events(server,clients,|s|s.set_pointer_focus(Some((c.conn,c.surface)),x.saturating_mul(256),y.saturating_mul(256)));
+            emit_events(server,clients,|s|s.pointer_axis(0,delta.saturating_mul(256)));
+            return;
+        }
+    }
+    if let Some(win)=focused {
+        if clients.iter().any(|c| !c.multi() && c.owns_window(win)) {
+            send_pointer(clients,win.pid,IN_SCROLL,delta,0,0,modifiers);
+        }
+    }
+}
+
+/// PC set-1 physical keys converted to the protocol's USB HID usages.
+/// The kernel's existing event lacks an independent extended-key identity;
+/// ambiguous keypad/extended codes are projected to its navigation meanings.
+fn usb_usage(sc:u8)->Option<u32> {
+    let usage=match sc {
+        0x01=>0x29, 0x02..=0x0a=>u32::from(sc)+0x1c, 0x0b=>0x27,
+        0x0c=>0x2d,0x0d=>0x2e,0x0e=>0x2a,0x0f=>0x2b,
+        0x10=>0x14,0x11=>0x1a,0x12=>0x08,0x13=>0x15,0x14=>0x17,0x15=>0x1c,
+        0x16=>0x18,0x17=>0x0c,0x18=>0x12,0x19=>0x13,0x1a=>0x2f,0x1b=>0x30,
+        0x1c=>0x28,0x1d=>0xe0,0x1e=>0x04,0x1f=>0x16,0x20=>0x07,0x21=>0x09,
+        0x22=>0x0a,0x23=>0x0b,0x24=>0x0d,0x25=>0x0e,0x26=>0x0f,
+        0x27=>0x33,0x28=>0x34,0x29=>0x35,0x2a=>0xe1,0x2b=>0x31,
+        0x2c=>0x1d,0x2d=>0x1b,0x2e=>0x06,0x2f=>0x19,0x30=>0x05,0x31=>0x11,
+        0x32=>0x10,0x33=>0x36,0x34=>0x37,0x35=>0x38,0x36=>0xe5,0x38=>0xe2,
+        0x39=>0x2c,0x3a=>0x39,0x3b..=0x44=>u32::from(sc)-1,
+        0x45=>0x53,0x46=>0x47,0x47=>0x4a,0x48=>0x52,0x49=>0x4b,
+        0x4b=>0x50,0x4d=>0x4f,0x4f=>0x4d,0x50=>0x51,0x51=>0x4e,
+        0x52=>0x49,0x53=>0x4c,0x57=>0x44,0x58=>0x45,0x5b=>0xe3,0x5c=>0xe7,
+        _=>return None,
+    };
+    Some(usage)
+}
+
 /// Terminal input for an invalidated surface generation must not wait for
 /// another presentation: the peer may never map again. Use the same feature
 /// projection as normal native input and its existing wire representation.
 pub(super) fn send_retired_input(client: &ClientState, kind: u8, x: i32, y: i32, value: u32) {
+    if client.multi() {return;} // the protocol model emitted the scoped leave
     let input = gui_protocol_v1::control::Input { kind, x, y, value };
     if let Some(input) = input.for_features(client.features) {
         libdunit::ipc_send(client.pid, &input.encode());
@@ -443,13 +530,62 @@ pub(super) fn legacy_target_pid(clients: &[ClientState], target: Option<WindowTa
     let target = target?;
     clients.iter().find(|c| c.window_id == Some(target.id)
         && c.surface_key() == Some(target.surface)
-        && !c.surface_lost && c.buffers.surface.frame.is_some()).map(|c| c.pid)
+        && !c.multi() && !c.surface_lost && c.buffers.surface.frame.is_some()).map(|c| c.pid)
 }
-pub(super) fn send_target_input(clients: &mut [ClientState], target: WindowTarget,
-                                kind: u8, x: i32, y: i32, value: u32) {
+pub(super) fn send_target_input(server:&mut Server,clients: &mut [ClientState], target: WindowTarget,
+                                kind: u8, x: i32, y: i32, value: u32, repeat:bool) {
+    let Some(c)=clients.iter().find(|c|c.window_id==Some(target.id)
+        && c.surface_key()==Some(target.surface) && !c.surface_lost) else {return;};
+    if c.multi() {
+        if !c.presented {return;}
+        if matches!(kind,IN_KEY|IN_KEY_UP) {
+            if let Some(usage)=u8::try_from(x).ok().and_then(usb_usage) {
+                let pressed=kind==IN_KEY;
+                let packets=server.key(usage,pressed,y as u32 &0x3f,pressed&&repeat);
+                let delivered=packets.iter().any(|(conn,packet)| *conn==c.conn
+                    && gui_protocol_v1::Header::decode(packet).is_ok_and(|h|h.object==c.surface));
+                route_events(server,clients,packets);
+                if delivered && pressed && (y&0x0e)==0 && (0x20..=0x7e).contains(&value) {
+                    let mut buf=[0u8;4];
+                    let text=(value as u8 as char).encode_utf8(&mut buf);
+                    emit_events(server,clients,|s|s.text_input(text));
+                }
+            }
+        }
+        return;
+    }
     if let Some(pid) = legacy_target_pid(clients, Some(target)) {
         send_input(clients, pid, kind, x, y, value);
     }
+}
+
+pub(super) fn window_is_multi(clients:&[ClientState],win:&Win)->bool {
+    clients.iter().any(|c|c.multi() && c.owns_window(win))
+}
+
+/// Map the authoritative model grab to the exact live shell window.
+pub(super) fn multi_grab_window(server:&Server,clients:&[ClientState],wins:&[Win])->Option<usize> {
+    let (conn,surface)=server.pointer_grab()?;
+    let c=clients.iter().find(|c|c.multi() && c.conn==conn && c.surface==surface && c.presented)?;
+    wins.iter().position(|w|w.alive && !w.minimized && c.owns_window(w))
+}
+pub(super) fn cancel_multi_grab(server:&mut Server,clients:&[ClientState]) {
+    emit_events(server,clients,|s|s.cancel_pointer_focus());
+}
+
+/// A surface-scoped close is distinct from exiting its owning process.
+pub(super) fn request_window_close(server: &mut Server, clients: &mut [ClientState], win: &Win) {
+    let Some(c) = clients.iter().find(|c| c.window_id == Some(win.id) && c.pid == win.pid) else { return; };
+    if c.features & gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1 != 0 {
+        if c.owns_window(win) {
+            if let Some(packet) = server.surface_close_packet(c.conn, c.surface) {
+                transmit_packet(server,c.conn,c.pid,true,&packet);
+            }
+        }
+        // Never translate a multi-surface close into a process-level quit.
+        return;
+    }
+    send_input(clients, win.pid, IN_QUIT, 0, 0, 0);
 }
 
 /// Send one input control message to a client.
@@ -489,6 +625,9 @@ pub(super) fn is_modifier_scancode(sc: u8) -> bool {
 
 /// Per-client compositing state held by the multi-client server loop.
 pub(super) struct ClientState {
+    pub(super) primary: bool,
+    pub(super) destroyed: bool,
+    geometry_seen: Option<gui_protocol_v1::wire::SurfaceGeometry>,
     pub(super) window_id: Option<crate::window_identity::WindowId>,
     pub(super) pid: u32,
     pub(super) conn: gui_protocol_v1::server::ConnId,
@@ -536,8 +675,11 @@ pub(super) struct ClientState {
 }
 
 impl ClientState {
-    const fn empty() -> ClientState {
+    fn empty() -> ClientState {
         ClientState {
+            primary: true,
+            destroyed: false,
+            geometry_seen: None,
             window_id: None,
             pid: 0,
             conn: 0,
@@ -568,6 +710,25 @@ impl ClientState {
             app: 0xFF,
             ws: 0,
         }
+    }
+
+    /// A sibling surface is admitted only by the authenticated protocol connection.
+    /// No process authority or retained image is created by copying peer metadata.
+    fn sibling(&self, surface: u64) -> Self {
+        let mut next = Self::empty();
+        next.primary = false;
+        next.pid = self.pid;
+        next.conn = self.conn;
+        next.features = self.features;
+        next.app = self.app;
+        next.ws = self.ws;
+        next.surface = surface;
+        next.buffers = self.buffers.sibling();
+        next
+    }
+
+    fn multi(&self) -> bool {
+        self.features & gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1 != 0
     }
 
     /// Reuse the shell slot over a legacy surface recreation or display-mode change.
@@ -602,26 +763,29 @@ impl ClientState {
 /// its announced buffer capability, or track geometry + feed the protocol
 /// packet through the Server and relay the replies back to the client.
 pub(super) fn dispatch_client_payload(
-    server:&mut Server,c:&mut ClientState,payload:&[u8],attachment:Option<dunit_transfer::OwnedHandle>,
+    server:&mut Server,clients:&mut Vec<ClientState>,primary:usize,payload:&[u8],attachment:Option<dunit_transfer::OwnedHandle>,
     reload:&mut bool,notify_out:&mut Vec<alloc::string::String>,transfers:&mut transfer_runtime::Runtime,
 ){
     let now=frame_runtime::monotonic_ns().unwrap_or(0)/1_000_000;
-    if dunit_transfer::Message::is_message(payload){transfers.packet(c.pid,payload,attachment,now);return;}
+    let pid=clients[primary].pid;
+    let conn=clients[primary].conn;
+    if dunit_transfer::Message::is_message(payload){transfers.packet(pid,payload,attachment,now);return;}
     if attachment.is_some(){return;}
-    handle_client_payload(server,c,payload,reload,notify_out);
-    // The next packet in this same pump must not inherit capture or transfer
-    // focus from a retired mapped surface.
-    if c.surface_lost { transfers.surface_lost(c.pid); }
-    transfers.peer(c.pid,c.features&gui_protocol_v1::wire::FEATURE_DATA_TRANSFER!=0);
+    handle_client_payload(server,clients,primary,payload,reload,notify_out);
+    // The next packet in this same pump must not inherit transfer focus.
+    if clients.iter().any(|c| c.conn==conn && c.surface_lost) { transfers.surface_lost(pid); }
+    transfers.peer(pid,clients[primary].features&gui_protocol_v1::wire::FEATURE_DATA_TRANSFER!=0);
 }
 
 pub(super) fn handle_client_payload(
     server: &mut Server,
-    c: &mut ClientState,
+    clients: &mut Vec<ClientState>,
+    primary: usize,
     payload: &[u8],
     reload: &mut bool,
     notify_out: &mut Vec<alloc::string::String>,
 ) {
+    let c=&mut clients[primary];
     if pointer_runtime::receive(c,payload){return;}
     if let Some(announcement) = gui_protocol_v1::control::Capability::decode(payload) {
         c.buffers.announce(announcement.object as u64,announcement.handle);
@@ -652,43 +816,72 @@ pub(super) fn handle_client_payload(
         .and_then(|op|Request::decode(op,&payload[gui_protocol_v1::wire::HEADER_LEN..]).ok());
     let importing=matches!(request,Some(Request::ImportBuffer{..}));
     let cap=if importing {c.buffers.capability(header.object)}else{None};
-    let was_active=server.negotiated_features(c.conn).is_some();
-    let replies=server.deliver(c.conn,payload,cap);
-    c.features=server.negotiated_features(c.conn).unwrap_or(0);
+    let conn=c.conn;
+    let pid=c.pid;
+    let was_active=server.negotiated_features(conn).is_some();
+    let was_multi=c.multi();
+    let replies=server.deliver(conn,payload,cap);
+    let features=server.negotiated_features(conn).unwrap_or(0);
+    for row in clients.iter_mut().filter(|row| row.conn==conn) { row.features=features; }
+    let multi=clients[primary].multi();
     let accepted=replies.iter().any(|reply| {
         let Ok(h)=gui_protocol_v1::Header::decode(reply) else{return false;};
         gui_protocol_v1::Opcode::from_u16(h.opcode_raw).and_then(|op|
             gui_protocol_v1::Event::decode(op,&reply[gui_protocol_v1::wire::HEADER_LEN..]).ok())
             ==Some(gui_protocol_v1::Event::Result{request:header.serial})
     });
-    if importing { c.buffers.import(header.object,accepted); }
+    if importing { clients[primary].buffers.import(header.object,accepted); }
     if accepted {
         match request {
-            Some(Request::CreateSurface{..})=>{c.surface=header.object;c.presented=false;c.configure_queue.retire();},
-            Some(Request::DestroyBuffer)=>c.buffers.destroy(header.object),
-            Some(Request::DestroySurface) if header.object == c.surface => {c.surface=0;c.configure_queue.retire();},
+            Some(Request::CreateSurface{..})=>{
+                if multi && (clients[primary].surface!=0 || clients[primary].destroyed) {
+                    let sibling=clients[primary].sibling(header.object);
+                    clients.push(sibling);
+                } else {
+                    let c=&mut clients[primary];
+                    c.surface=header.object;
+                    c.geometry_seen=None;
+                    c.presented=false;
+                    c.configure_queue.retire();
+                }
+            },
+            Some(Request::DestroyBuffer)=>clients[primary].buffers.destroy(header.object),
+            Some(Request::DestroySurface)=> {
+                if let Some(c)=clients.iter_mut().find(|c| c.conn==conn && c.surface==header.object) {
+                    if multi || c.buffers.surface.frame.is_some() { c.lose_surface(); }
+                    c.surface=0;
+                    c.configure_queue.retire();
+                    c.destroyed=multi;
+                }
+            },
             Some(Request::Commit{configure,..}) => {
-                c.configure_queue.accepted(header.object,configure,header.serial);
+                if let Some(c)=clients.iter_mut().find(|c| c.conn==conn && c.surface==header.object) {
+                    c.configure_queue.accepted(header.object,configure,header.serial);
+                }
             },
             _=>{}
         }
     }
     // A disconnected or fatally closed active connection cannot recommit.
-    // Retire its mappings now, not only when the process later exits.
-    if was_active && server.negotiated_features(c.conn).is_none() {
-        if c.buffers.surface.frame.is_some() { c.lose_surface(); }
-        c.buffers.clear();
-        c.surface=0;
-        c.configure_queue.retire();
-    }
-    refresh_client(server,c);
-    for reply in &replies {
-        if libdunit::ipc_send(c.pid,reply) == reply.len() as isize
-            && opcode_of(reply) == Some(Opcode::ScreenInfo)
-        {
-            // The initial snapshot is emitted as part of HELLO exchange.
-            c.screen_seen = server.screen_info();
+    // Retire one import owner and all views, not only the primary slot.
+    if was_active && server.negotiated_features(conn).is_none() {
+        for row in clients.iter_mut().filter(|row| row.conn==conn) {
+            if was_multi || row.buffers.surface.frame.is_some() { row.lose_surface(); }
+            row.surface=0;
+            row.configure_queue.retire();
+            row.destroyed=was_multi;
         }
+        clients[primary].buffers.clear();
+    }
+    for row in clients.iter_mut().filter(|row| row.conn==conn) {
+        refresh_client(server,row);
+    }
+    for reply in &replies {
+        let sent=transmit_packet(server,conn,pid,was_multi||multi,reply);
+        if sent && opcode_of(reply)==Some(Opcode::ScreenInfo) {
+            clients[primary].screen_seen=server.screen_info();
+        }
+        if !sent && (was_multi||multi) {break;}
     }
 }
 
@@ -697,9 +890,10 @@ pub(super) fn handle_client_payload(
 pub(super) fn send_screen_updates(server: &mut Server, clients: &mut [ClientState]) {
     let Some(info) = server.screen_info() else { return; };
     for client in clients {
+        if !client.primary { continue; }
         if client.screen_seen == Some(info) { continue; }
         if let Some(packet) = server.screen_info_packet(client.conn) {
-            if libdunit::ipc_send(client.pid, &packet) == packet.len() as isize {
+            if transmit_packet(server,client.conn,client.pid,client.multi(),&packet) {
                 client.screen_seen = Some(info);
             }
         }
@@ -707,15 +901,32 @@ pub(super) fn send_screen_updates(server: &mut Server, clients: &mut [ClientStat
 }
 
 
+/// Reconcile a fatal transport loss even when no further inbound packet
+/// arrives. Disconnect is connection-wide; ordinary surface close is not.
+pub(super) fn retire_disconnected_multi(server:&Server,clients:&mut [ClientState]) {
+    for c in clients.iter_mut().filter(|c|c.multi() && server.negotiated_features(c.conn).is_none()) {
+        if c.primary { c.buffers.clear(); }
+        c.lose_surface();
+        c.surface=0;
+        c.destroyed=true;
+        c.features=0;
+        c.buffers.surface.trim_retained();
+        c.buf_ptr=core::ptr::null();
+        c.buf_size=0;
+    }
+}
+
 pub(super) fn refresh_client(server:&Server,c:&mut ClientState) {
     let old=c.buffers.surface.frame.map(|f|f.commit);
     if let Err(reason) = c.buffers.sync(server, c.conn, c.surface) {
         libdunit::println(&alloc::format!("gui_server: FAIL committed image binding ({})", reason));
         if old.is_some() { c.lose_surface(); }
+        if c.multi() || c.destroyed { c.buffers.surface.trim_retained(); }
         c.buf_ptr = core::ptr::null();
         c.buf_size = 0;
         return;
     }
+    if c.multi() || c.destroyed { c.buffers.surface.trim_retained(); }
     (c.buf_ptr,c.buf_size)=c.buffers.image();
     if let Some(frame)=c.buffers.surface.frame {
         if old!=Some(frame.commit) || frame.damage.continuous {
@@ -759,6 +970,8 @@ pub(super) fn spawn_client_args(
         settings::AppKind::Gui => (entry.exec.as_str(), None),
         settings::AppKind::Cli | settings::AppKind::Tui => (terminal?, Some(entry.exec.as_str())),
     };
+    #[cfg(feature="native-multi-surface")]
+    server.tick(frame_runtime::monotonic_ns().unwrap_or(0));
     let conn = server.connect()?;
     let mut argv=alloc::vec![exec];
     if let Some(command)=command{argv.extend_from_slice(&["--execute",command]);}
@@ -884,6 +1097,12 @@ pub(super) fn serve_two_clients(
     // resolution edit is diffed against the true boot mode (see that fn's head).
     let boot_display = cfg.settings.display;
     let mut server = Server::new();
+    #[cfg(feature="native-multi-surface")]
+    {
+        assert!(server.configure_surface_admission(1,4,32));
+        server.enable_surface_extensions(true,false);
+        server.tick(frame_runtime::monotonic_ns().unwrap_or(0));
+    }
     let mut transfers=transfer_runtime::Runtime::new(cfg.settings.transfers.timeout_ms as u64);
     let mut clients: Vec<ClientState> = Vec::new();
     // Initial presentations run after desktop resource preparation. Their
@@ -919,7 +1138,7 @@ pub(super) fn serve_two_clients(
         &mut argb_blit_logged,
     ) {}
 
-    for c in clients.iter() {
+    for c in clients.iter().filter(|c| c.primary) {
         let mut status = libdunit::WaitStatus::empty();
         for _ in 0..50 {
             if libdunit::wait(c.pid, &mut status) == c.pid as isize {
@@ -931,27 +1150,57 @@ pub(super) fn serve_two_clients(
     both
 }
 
-/// Push a server-initiated CONFIGURE to the client that owns `pid` and forward it
+/// Push a server-initiated CONFIGURE to the exact live window surface and forward it
 /// to that client, so it re-imports a `w`x`h` buffer (Phase 3 maximize / restore /
 /// fullscreen). The client's re-negotiation (IMPORT/ATTACH/COMMIT with a fresh
 /// object id) is drained by the desktop loop's `pump_clients`, which updates the
 /// client's `ClientState` geometry; the per-frame Win<->ClientState sync then
 /// mirrors the fresh buffer + size into the owning `Win`. A no-op for an unknown
-/// pid or a client that never announced a surface object (so a fixed-size client
+/// surface or a client that never announced a surface object (so a fixed-size client
 /// that ignores CONFIGURE is simply never asked to resize).
 pub(super) fn reconfigure_client(
     server: &mut Server,
     clients: &mut [ClientState],
-    pid: u32,
+    win: &Win,
     w: u32,
     h: u32,
     state: u32,
 ) {
-    let Some(c) = clients.iter_mut().find(|c| c.pid == pid && c.surface != 0) else {
+    let Some(c) = clients.iter_mut().find(|c| c.owns_window(win) && c.surface != 0) else {
         return;
     };
     c.configure_queue.request((w,h,state));
     send_pending_config(server,c);
+}
+
+/// Publish the actual composed content geometry on each negotiated surface.
+pub(super) fn publish_surface_geometry(server:&mut Server,clients:&mut [ClientState],
+    wins:&[Win],effects:&crate::window_effects::Effects,now:u64) {
+    for c in clients.iter_mut().filter(|c|c.multi() && c.surface!=0) {
+        let info=if c.presented && c.ready {
+            let Some(win)=wins.iter().find(|win|win.alive && c.owns_window(win)) else {continue;};
+            let visual=effects.input_geometry(win,now);
+            gui_protocol_v1::wire::SurfaceGeometry {
+                content:gui_protocol_v1::Rect{x:visual.cx,y:visual.cy,w:visual.sw.max(1) as u32,h:visual.sh.max(1) as u32},
+                scale_milli:1000, mapped:true,
+            }
+        } else if c.buffers.surface.frame.is_none() {
+            // Unmap preserves the protocol surface identity. Report the last
+            // measured real rectangle with mapped=false, never invent one.
+            let Some(mut old)=c.geometry_seen else {continue;};
+            old.mapped=false; old
+        } else {continue;};
+        if c.geometry_seen==Some(info) {continue;}
+        if let Ok(Some(packet))=server.surface_geometry_packet(c.conn,c.surface,info) {
+            if transmit_packet(server,c.conn,c.pid,true,&packet) {c.geometry_seen=Some(info);}
+        }
+    }
+}
+
+/// A multi-surface right press has a real release, unlike old context-menu-only
+/// sideband delivery. The protocol seat retains the correct grab owner.
+pub(super) fn release_window_right(server:&mut Server,clients:&[ClientState]) {
+    emit_events(server,clients,|s|s.pointer_button(2,false));
 }
 
 /// Keep one server CONFIGURE outstanding until its exact commit is displayed.
@@ -964,7 +1213,7 @@ fn send_pending_config(server: &mut Server, c: &mut ClientState) {
                     c.configure_queue.sent(c.surface,header.serial);
                 }
             }
-            libdunit::ipc_send(c.pid,&packet);
+            transmit_packet(server,c.conn,c.pid,c.multi(),&packet);
         }
     }
 }
@@ -973,11 +1222,8 @@ fn send_pending_config(server: &mut Server, c: &mut ClientState) {
 /// policy CONFIGURE. This preserves server serial order and lets a new client
 /// finish its first presentation before a restore/rule/self-test resizes it.
 pub(super) fn complete_desktop_frames(server: &mut Server, clients: &mut [ClientState]) {
-    for (conn, packet) in server.composite() {
-        if let Some(c) = clients.iter().find(|c| c.conn == conn) {
-            libdunit::ipc_send(c.pid, &packet);
-        }
-    }
+    let packets=server.composite();
+    route_events(server,clients,packets);
     // Callback-free commits also finish composition; never make resizing
     // depend on the client having requested a FRAME_DONE notification.
     for c in clients.iter_mut().filter(|c| c.win_created && c.buffers.surface.frame.is_some()) {
@@ -1000,6 +1246,7 @@ pub(super) fn keyboard_window(wins: &[Win], z: &[usize], workspace: usize) -> Op
 }
 /// Keep OUT before IN and both before the next input to a newly focused client.
 pub(super) fn sync_keyboard_focus(
+    server:&mut Server,
     pointer_modes:&mut pointer_runtime::Runtime,
     lifecycle: &mut crate::input_lifecycle::Lifecycle<WindowTarget>,
     clients: &mut [ClientState],
@@ -1007,6 +1254,7 @@ pub(super) fn sync_keyboard_focus(
     z: &[usize],
     workspace: usize,
     blocked: bool,
+    modifiers:u8,
 ) {
     let next = if blocked {
         None
@@ -1015,12 +1263,16 @@ pub(super) fn sync_keyboard_focus(
     };
     let legacy_pid = legacy_target_pid(clients,next);
     pointer_modes.reconcile(clients,legacy_pid);
+    let model_target=next.and_then(|target| clients.iter().find(|c| c.multi() && c.presented
+        && c.window_id==Some(target.id) && c.surface_key()==Some(target.surface) && !c.surface_lost))
+        .map(|c|(c.conn,c.surface));
+    emit_events(server,clients,|s|s.set_keyboard_focus(model_target,u32::from(modifiers)&0x3f));
     if let Some(change) = lifecycle.focus(next) {
         if let Some(target) = change.previous {
-            send_target_input(clients, target, IN_FOCUS_OUT, 0, 0, 0);
+            send_target_input(server,clients, target, IN_FOCUS_OUT, 0, 0, 0,false);
         }
         if let Some(target) = change.current {
-            send_target_input(clients, target, IN_FOCUS_IN, 0, 0, 0);
+            send_target_input(server,clients, target, IN_FOCUS_IN, 0, 0, 0,false);
         }
     }
 }

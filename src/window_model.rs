@@ -190,7 +190,7 @@ pub(super) fn request_window_geometry(
     win.desired_size = (pending || (win.surface_w, win.surface_h) != (width, height))
         .then_some((width, height));
     if win.desired_size.is_some() {
-        reconfigure_client(server, clients, win.pid, width as u32, height as u32, 1);
+        reconfigure_client(server, clients, win, width as u32, height as u32, 1);
     }
 }
 
@@ -212,6 +212,7 @@ pub(super) fn win_app_id<'a>(apps: &'a Applications, app: u8) -> Option<&'a str>
 /// `restore`) plus the `maximized` flag, so a later restore reopens it maximized
 /// yet with a sane un-maximize size. No-op for id-less windows.
 pub(super) fn session_remember(session: &mut Session, apps: &Applications, w: &Win) {
+    if !w.persist_geometry {return;}
     let Some(id) = win_app_id(apps, w.app) else {
         return;
     };
@@ -284,6 +285,7 @@ pub(super) struct Win {
     pub(super) surface: Option<crate::surface_image::SurfaceKey>,
     pub(super) motion: Option<Motion>,
     pub(super) pid: u32,
+    pub(super) persist_geometry: bool,
     pub(super) lua_floating: bool,
     pub(super) cx: i32,
     pub(super) cy: i32,
@@ -346,7 +348,8 @@ impl Win {
         let (sw, sh) = (client.surf_w as i32, client.surf_h as i32);
         Self {
             id, surface: client.surface_key(),
-            pid: client.pid, cx: origin.0, cy: origin.1, sw, sh,
+            pid: client.pid, persist_geometry:client.features&gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1==0,
+            cx: origin.0, cy: origin.1, sw, sh,
             surface_w: sw, surface_h: sh, desired_size: None,
             buf_ptr: client.buf_ptr, buf_size: client.buf_size, alive: true,
             traffic_lights: ly.traffic_lights, title_h: ly.title_h, border: ly.border,

@@ -221,7 +221,7 @@ pub(super) fn start(
 /// headlessly (the in-process self-test cannot cross an address-space boundary).
 pub(super) fn resize_one_client(
     server: &mut Server,
-    clients: &mut [ClientState],
+    clients: &mut Vec<ClientState>,
     pending_notifies: &mut Vec<alloc::string::String>,
     reload_seen: &mut bool,
     transfers: &mut transfer_runtime::Runtime,
@@ -253,7 +253,7 @@ pub(super) fn resize_one_client(
         }
         let n = n as usize;
         let attachment=if attached!=0{Some(unsafe{dunit_transfer::OwnedHandle::adopt(attached)})}else{None};
-        let idx = match clients.iter().position(|c| c.pid == sender) {
+        let idx = match clients.iter().position(|c| c.primary && c.pid == sender) {
             Some(i) => i,
             None => continue,
         };
@@ -261,7 +261,7 @@ pub(super) fn resize_one_client(
         // proof: capture its reload ping into `reload_seen` so the first interactive
         // session re-applies the edited `[display]` rather than dropping the signal.
         // A NOTIFY posted mid-resize is still preserved (bring-up race safety).
-        dispatch_client_payload(server,&mut clients[idx],&rx[..n],attachment,reload_seen,pending_notifies,transfers);
+        dispatch_client_payload(server,clients,idx,&rx[..n],attachment,reload_seen,pending_notifies,transfers);
         transfers.flush();
         // Route every frame callback to its owner (keeps the other clients live).
         // Mirror `pump_clients`: a client that completes its handshake here (a
@@ -279,10 +279,10 @@ pub(super) fn resize_one_client(
                 0
             };
             for c in clients.iter_mut() {
-                if c.conn != *fc {
+                if c.conn != *fc || c.surface != gui_protocol_v1::Header::decode(fp).map(|h|h.object).unwrap_or(0) {
                     continue;
                 }
-                libdunit::ipc_send(c.pid, fp);
+                transmit_packet(server,c.conn,c.pid,c.features&gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1!=0,fp);
                 if status == 0 && !c.buf_ptr.is_null() && c.surf_w > 0 && c.surf_h > 0 {
                     c.ready = true;
                 }
@@ -339,7 +339,7 @@ pub(super) fn present_clients(
     }
     let target = clients.len().min(2);
     let mut rx = [0u8; 256];
-    let mut presented_total = clients.iter().filter(|c| c.presented).count();
+    let mut presented_total = clients.iter().filter(|c| c.primary && c.presented).count();
     for _ in 0..128 {
         if presented_total >= target {
             break;
@@ -355,10 +355,10 @@ pub(super) fn present_clients(
         } else {
             None
         };
-        let Some(idx) = clients.iter().position(|c| c.pid == sender) else {
+        let Some(idx) = clients.iter().position(|c| c.primary && c.pid == sender) else {
             continue;
         };
-        dispatch_client_payload(server, &mut clients[idx], &rx[..n as usize], attachment,
+        dispatch_client_payload(server, clients, idx, &rx[..n as usize], attachment,
                                 reload_seen, pending_notifies, transfers);
         transfers.flush();
 
@@ -376,14 +376,11 @@ pub(super) fn present_clients(
             }
             if !c.presented {
                 c.presented = true;
-                presented_total += 1;
+                if c.primary { presented_total += 1; }
             }
         }
-        for (conn, packet) in server.composite() {
-            if let Some(c) = clients.iter().find(|c| c.conn == conn) {
-                libdunit::ipc_send(c.pid, &packet);
-            }
-        }
+        let packets=server.composite();
+        route_events(server,clients,packets);
     }
     let both = presented_total >= 2;
     if both {

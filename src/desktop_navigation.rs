@@ -190,13 +190,29 @@ pub(super) fn reap_windows_of(
     let mut victims: Vec<usize> = (0..wins.len()).filter(|&i| wins[i].pid == pid).collect();
     victims.sort_unstable();
     for &wi in victims.iter().rev() {
-        wins.remove(wi);
-        z.retain(|&i| i != wi);
-        for i in z.iter_mut() {
-            if *i > wi {
-                *i -= 1;
-            }
-        }
-        adjust_indices_after_removal(drag, pressed_win, input_focus, wi);
+        remove_window_at(wi,wins,z,drag,pressed_win,input_focus);
     }
+}
+
+/// Retire exactly one native window, preserving all sibling windows.
+pub(super) fn reap_window_id(
+    id: crate::window_identity::WindowId,
+    wins: &mut Vec<Win>,
+    z: &mut Vec<usize>,
+    drag: &mut Option<Capture>,
+    pressed_win: &mut Option<usize>,
+    input_focus: &mut Option<usize>,
+) {
+    if let Some(wi)=wins.iter().position(|w| w.id==id) {
+        remove_window_at(wi,wins,z,drag,pressed_win,input_focus);
+    }
+}
+fn remove_window_at(
+    wi:usize, wins:&mut Vec<Win>, z:&mut Vec<usize>, drag:&mut Option<Capture>,
+    pressed_win:&mut Option<usize>,input_focus:&mut Option<usize>,
+) {
+    wins.remove(wi);
+    z.retain(|&i|i!=wi);
+    for i in z.iter_mut() { if *i>wi { *i-=1; } }
+    adjust_indices_after_removal(drag,pressed_win,input_focus,wi);
 }

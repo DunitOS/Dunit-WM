@@ -133,6 +133,7 @@ pub fn run(action: settings::policy::Action, c: &mut Context) {
                     apps: c.apps,
                 };
                 if action == Action::Close {
+                    if !window_is_multi(c.clients,w) {
                     c.effects.start(
                         w,
                         c.back,
@@ -147,7 +148,8 @@ pub fn run(action: settings::policy::Action, c: &mut Context) {
                         &style,
                     );
                     w.alive = false;
-                    send_input(c.clients, w.pid, IN_QUIT, 0, 0, 0);
+                    }
+                    request_window_close(c.server, c.clients, w);
                 } else {
                     c.effects
                         .minimize(w, c.back, c.bw, c.bh, target, c.now, c.duration, &style);

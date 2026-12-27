@@ -167,7 +167,7 @@ struct PointerSession {
     left: bool,
     right: bool,
     relative: bool,
-    captured_pid: Option<u32>,
+    captured_target: Option<WindowTarget>,
     keyboard: input_lifecycle::Lifecycle<WindowTarget>,
     pending_key: Option<libdunit::KeyEvent>,
 }
@@ -428,8 +428,8 @@ fn run_desktop_session(
     let mut prev_right = pointer.right;
     let mut drag: Option<Capture> = None;
     let resize_cursors = cursor::ResizeCursors::new();
-    let mut pressed_win = pointer.captured_pid.and_then(|pid|
-        wins.iter().position(|w| w.alive && w.pid == pid));
+    let mut pressed_win = pointer.captured_target.and_then(|target|
+        wins.iter().position(|w| w.alive && w.target()==Some(target)));
     let mut input_focus: Option<usize> = None; // window under the pointer
     let mut pointer_modes=pointer_runtime::Runtime::default();
     pointer_modes.state.position=(pointer.state.x as i32,pointer.state.y as i32);
@@ -542,6 +542,8 @@ fn run_desktop_session(
         let frame_start=frame_runtime::monotonic_ns().unwrap_or_else(|error|{
             libdunit::println(&alloc::format!("gui_server: FAIL frame clock {}",error));libdunit::exit(1)
         });
+        #[cfg(feature="native-multi-surface")]
+        server.tick(frame_start);
         performance.begin_work();
         performance.queues();
         let animation_clock = animation_time_ms();
@@ -560,7 +562,8 @@ fn run_desktop_session(
             libdunit::println(&alloc::format!("gui_server: FAIL protocol pump {}",error));libdunit::exit(1);
         }
         performance.finish(performance::Stage::Pump, perf_pump);
-        if window_lifecycle::reconcile_surfaces(clients, &mut wins, &mut drag,
+        retire_disconnected_multi(server,clients);
+        if window_lifecycle::reconcile_surfaces(clients, &mut wins, &mut z, &mut drag,
             &mut pressed_win, &mut input_focus, &mut switcher, &mut keyboard_lifecycle,
             &mut pointer_modes, &mut effects, &mut session, &apps, animation_now) {
             last_lx = i32::MIN;
@@ -645,7 +648,7 @@ fn run_desktop_session(
                         "gui_server: [display] changed on reload — re-entering session",
                     );
                     for win in &wins {
-                        if let Some(client) = clients.iter_mut().find(|c| c.pid == win.pid) {
+                        if let Some(client) = clients.iter_mut().find(|c| c.window_id == Some(win.id) && c.pid == win.pid) {
                             if !win.alive && !client.surface_suspended { continue; }
                             client.placement = Some(Placement { cx: win.cx, cy: win.cy, size: (win.sw, win.sh),
                                 state: win.state, restore: win.restore, lua_floating: win.lua_floating, st_step: win.st_step,
@@ -658,7 +661,8 @@ fn run_desktop_session(
                     pending_notifies.append(&mut notify_requests);
                     pointer.left = prev_left;
                     pointer.right = prev_right;
-                    pointer.captured_pid = pressed_win.map(|wi| wins[wi].pid);
+                    pointer.captured_target = pressed_win.filter(|&wi| !window_is_multi(clients,&wins[wi])).and_then(|wi| wins[wi].target());
+                    cancel_multi_grab(server,clients);
                     pointer_modes.revoke(clients);
                     pointer.keyboard = keyboard_lifecycle;
                     performance.flush();
@@ -821,11 +825,13 @@ fn run_desktop_session(
                     if all_settled && *argb_blit_logged && !clients.is_empty() {
                         recycle_pre = clients.len();
                         for &wi in &live {
-                            effects.start(&wins[wi],&back,bw,bh,wins[wi].outer(),animation_now,anim_duration_ms,
-                        animation::Effect::Fade,animation::Easing::ease_out(),true,
-                        &window_effects::PaintStyle{visuals:&skin,theme:&theme,layout:&ly,effects:&fx,font:font.as_ref(),apps:&apps});
-                    wins[wi].alive = false;
-                            send_input(clients, wins[wi].pid, IN_QUIT, 0, 0, 0);
+                            if !window_is_multi(clients,&wins[wi]) {
+                                effects.start(&wins[wi],&back,bw,bh,wins[wi].outer(),animation_now,anim_duration_ms,
+                                    animation::Effect::Fade,animation::Easing::ease_out(),true,
+                                    &window_effects::PaintStyle{visuals:&skin,theme:&theme,layout:&ly,effects:&fx,font:font.as_ref(),apps:&apps});
+                                wins[wi].alive = false;
+                            }
+                            request_window_close(server, clients, &wins[wi]);
                         }
                         recycle_deadline = ticks.saturating_add(600); // ~10s budget
                         recycle_phase = 1;
@@ -883,7 +889,7 @@ fn run_desktop_session(
                 w.cx=commit.cx;w.cy=commit.cy;
                 if w.sw!=commit.width||w.sh!=commit.height {
                     w.sw=commit.width;w.sh=commit.height;w.desired_size=Some((commit.width,commit.height));
-                    reconfigure_client(server,clients,w.pid,commit.width as u32,commit.height as u32,1);}
+                    reconfigure_client(server,clients,w,commit.width as u32,commit.height as u32,1);}
             }
         }
         shell.advance(animation_now);
@@ -893,7 +899,7 @@ fn run_desktop_session(
         // Route every queued transition in order, bounded independently of
         // queue refill. A stationary pass still reconciles moved window geometry.
         shell_clicks.clear();
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
+        sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),pointer.modifiers);
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
         let pointer_focus = if transfers.active().is_some()||drag.is_some(){None}else{legacy_target_pid(clients,keyboard_lifecycle.current())};
         pointer_modes.service(clients,pointer_focus);
@@ -918,10 +924,11 @@ fn run_desktop_session(
                     buttons: event.buttons, wheel: event.wheel };
                 if event.flags & libdunit::pointer::LOST_BEFORE != 0 {
                     pointer_modes.revoke(clients);
+                    cancel_multi_grab(server,clients);
                     // A new owner or an overrun has no trustworthy press history.
                     // Leave cancels client presses/selection without activation.
                     for wi in [pressed_win, input_focus.filter(|wi| Some(*wi) != pressed_win)].into_iter().flatten() {
-                        if wins[wi].alive { send_pointer(clients,wins[wi].pid,IN_LEAVE,0,0, 0, pointer.modifiers); }
+                        if wins[wi].alive { send_window_pointer(server,clients,&wins[wi],IN_LEAVE,0,0, 0, pointer.modifiers); }
                     }
                     transfers.cancel();
                     drag = None;
@@ -953,11 +960,21 @@ fn run_desktop_session(
         let workspace_input=desktop_tracks.sample(desktop_motion::WORKSPACE,(0,0,bw as i32,bh as i32),animation_now);
         let (wx,wy)=desktop_motion::logical_point(workspace_input.rect,mx,my,bw,bh);
         let left = m.left();
-        let press = left && !prev_left;
-        if press {if let Some(target)=shell.event_target(mx,my){shell_clicks.push(target);}}
+        let mut press = left && !prev_left;
         let release = !left && prev_left;
         let right = m.right();
-        let rpress = right && !prev_right;
+        let mut rpress = right && !prev_right;
+        // A held native surface grab owns subsequent button edges even when
+        // the cursor has crossed into a sibling or onto compositor controls.
+        if let Some(wi)=multi_grab_window(server,clients,&wins) {
+            if wins[wi].ws!=current_ws { cancel_multi_grab(server,clients); }
+            else {
+                let (x,y)=effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy);
+                if press {send_window_pointer(server,clients,&wins[wi],IN_DOWN,x,y,0,pointer.modifiers);pressed_win=Some(wi);press=false;}
+                if rpress {send_window_pointer(server,clients,&wins[wi],IN_DOWN,x,y,1,pointer.modifiers);rpress=false;}
+            }
+        } else if server.pointer_grab().is_some() {cancel_multi_grab(server,clients);}
+        if press {if let Some(target)=shell.event_target(mx,my){shell_clicks.push(target);}}
         desktop_widgets.reflow(bw,bh,&ins);
         if wg.enabled && !desktop_widgets.empty() {desktop_widgets.refresh(animation_now,animation_clock.is_some());}
         // Widgets are below clients and shell overlays. Exact window mask and
@@ -993,7 +1010,7 @@ fn run_desktop_session(
         let (qs_applet,qs_edge)=active_qs_anchor.or_else(||shell.first_quicksettings_anchor()).unwrap_or(((0,0,0,0),panel_edge));
         let in_shell = |x: i32, y: i32| shell.contains(x,y);
 
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
+        sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),pointer.modifiers);
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
         // --- Right-button press: forward to the content window under the cursor
@@ -1007,9 +1024,9 @@ fn run_desktop_session(
                 if wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized && !effects.covers(wins[wi].shell_id(),animation_now) && window_painter::accepts_point(&effects, &wins[wi], animation_now, &theme, &fx, wx, wy, true) {
                     z.retain(|&i| i != wi);
                     z.push(wi);
-                    sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,false);
+                    sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,false,pointer.modifiers);
                     if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
-                    let (x,y)=effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy);send_pointer(clients, wins[wi].pid,IN_DOWN,x,y, 1, pointer.modifiers);
+                    let (x,y)=effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy);send_window_pointer(server,clients,&wins[wi],IN_DOWN,x,y, 1, pointer.modifiers);
                     break;
                 }
             }
@@ -1118,17 +1135,19 @@ fn run_desktop_session(
             if let Some(wi)=hit {
                 let visual=effects.input_geometry(&wins[wi],animation_now);
                 effects.cancel_geometry(wins[wi].shell_id());
-                if (visual.sw,visual.sh)!=(wins[wi].sw,wins[wi].sh){wins[wi].desired_size=Some((visual.sw,visual.sh));reconfigure_client(server,clients,wins[wi].pid,visual.sw as u32,visual.sh as u32,1);}
+                if (visual.sw,visual.sh)!=(wins[wi].sw,wins[wi].sh){wins[wi].desired_size=Some((visual.sw,visual.sh));reconfigure_client(server,clients,&wins[wi],visual.sw as u32,visual.sh as u32,1);}
                 wins[wi].cx=visual.cx;wins[wi].cy=visual.cy;wins[wi].sw=visual.sw;wins[wi].sh=visual.sh;
                 // Raise: move wi to the top of the z-order.
                 z.retain(|&i| i != wi);
                 z.push(wi);
                 if wins[wi].in_close(wx, wy, &skin) {
-                    effects.start(&wins[wi],&back,bw,bh,wins[wi].outer(),animation_now,anim_duration_ms,
-                        animation::Effect::Fade,animation::Easing::ease_out(),true,
-                        &window_effects::PaintStyle{visuals:&skin,theme:&theme,layout:&ly,effects:&fx,font:font.as_ref(),apps:&apps});
-                    wins[wi].alive = false;
-                    send_input(clients, wins[wi].pid, IN_QUIT, 0, 0, 0);
+                    if !window_is_multi(clients,&wins[wi]) {
+                        effects.start(&wins[wi],&back,bw,bh,wins[wi].outer(),animation_now,anim_duration_ms,
+                            animation::Effect::Fade,animation::Easing::ease_out(),true,
+                            &window_effects::PaintStyle{visuals:&skin,theme:&theme,layout:&ly,effects:&fx,font:font.as_ref(),apps:&apps});
+                        wins[wi].alive = false;
+                    }
+                    request_window_close(server, clients, &wins[wi]);
                     drag = None;
                     // Remember where it was before it goes away, so reopening the
                     // app restores its last geometry.
@@ -1165,9 +1184,9 @@ fn run_desktop_session(
                                                   (wx, wy), (bw, bh), &ly, &ins));
                 } else if wins[wi].in_content(wx, wy) {
                     // Click landed on client content: forward it to the client.
-                    sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,false);
+                    sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,false,pointer.modifiers);
                     if pointer_modes.take_cancelled(){drag=None;input_focus=None;last_lx=i32::MIN;}
-                    let (x,y)=effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy);send_pointer(clients, wins[wi].pid,IN_DOWN,x,y, 0, pointer.modifiers);
+                    let (x,y)=effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy);send_window_pointer(server,clients,&wins[wi],IN_DOWN,x,y, 0, pointer.modifiers);
                     transfers.begin_press(wins[wi].pid,mx,my);
                     pressed_win = Some(wi);
                 }
@@ -1198,7 +1217,7 @@ fn run_desktop_session(
             }
         }
 
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
+        sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),pointer.modifiers);
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
         // --- Pointer focus + motion routed to the topmost content window ---
@@ -1219,13 +1238,13 @@ fn run_desktop_session(
         };
         // Preserve the existing client's implicit button grab until a real
         // transfer takes it over, including a first movement outside its window.
-        let cur=if left&&!transfers.dragging(){pressed_win.filter(|wi|wins[*wi].alive).or(cur)}else{cur};
+        let cur=multi_grab_window(server,clients,&wins).or(if left&&!transfers.dragging(){pressed_win.filter(|wi|wins[*wi].alive).or(cur)}else{cur});
         let cur=pointer_modes.owner().and_then(|pid|wins.iter().position(|w|w.pid==pid&&w.alive)).or(cur);
         let same_target = cur == input_focus;
         if !same_target {
             if let Some(old) = input_focus {
                 if wins[old].alive {
-                    send_pointer(clients, wins[old].pid, IN_LEAVE, 0, 0, 0, pointer.modifiers);
+                    send_window_pointer(server,clients,&wins[old], IN_LEAVE, 0, 0, 0, pointer.modifiers);
                 }
             }
             input_focus = cur;
@@ -1247,7 +1266,7 @@ fn run_desktop_session(
                     c.features & gui_protocol_v1::wire::FEATURE_INPUT_LIFECYCLE != 0
                 }),
             ) {
-                send_pointer(clients, win.pid, IN_MOVE, point.0, point.1, 0, pointer.modifiers);
+                send_window_pointer(server,clients,win, IN_MOVE, point.0, point.1, 0, pointer.modifiers);
                 (last_lx, last_ly) = point;
             }
         }
@@ -1257,7 +1276,7 @@ fn run_desktop_session(
             if transfers.dragging(){
                 if let Some(wi)=transfers.active().and_then(|(_,_,target,_)|target).and_then(|pid|wins.iter().position(|w|w.pid==pid&&w.alive)){
                     raise_window(&mut z,wi);
-                    sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,false);
+                    sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,false,pointer.modifiers);
                     if pointer_modes.take_cancelled(){drag=None;input_focus=None;last_lx=i32::MIN;}
                 }
                 transfers.drop_pointer(animation_now);
@@ -1269,12 +1288,13 @@ fn run_desktop_session(
             }
             else if let Some(wi) = pressed_win {
                 if wins[wi].alive {
-                    let (x,y)=effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy);send_pointer(clients, wins[wi].pid,IN_UP,x,y, 0, pointer.modifiers);
+                    let (x,y)=effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy);send_window_pointer(server,clients,&wins[wi],IN_UP,x,y, 0, pointer.modifiers);
                 }
             }
             pressed_win = None;
             transfers.end_press();
         }
+        if prev_right && !right {release_window_right(server,clients);}
         prev_left = left;
         prev_right = right;
 
@@ -1285,9 +1305,8 @@ fn run_desktop_session(
         // as IN_SCROLL (delta in `lx`). Clients that don't scroll ignore it; the
         // terminal uses it to move through its scrollback history.
         if m.wheel != 0 {
-            if let Some(wi) = focused {
-                send_pointer(clients, wins[wi].pid, IN_SCROLL, m.wheel, 0, 0, pointer.modifiers);
-            }
+            let hit=cur.map(|wi|(&wins[wi],effects.input_geometry(&wins[wi],animation_now).content_position(wx,wy)));
+            send_window_scroll(server,clients,focused.map(|wi|&wins[wi]),hit,m.wheel,pointer.modifiers);
         }
 
         pointer_sample=batch.next(||libdunit::pointer::read_with_motion(pointer.input)).unwrap_or_else(|error|{
@@ -1311,11 +1330,11 @@ fn run_desktop_session(
             if ev.pressed&&ev.scancode==SC_ESC&&transfers.active().is_some(){transfers.cancel();continue;}
             // Synchronize before every key, not once per frame: a preceding
             // shortcut or switcher commit may already have raised another window.
-            sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
+            sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),ev.mods);
             if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
             let key_observation=keyboard_lifecycle.observe(ev.scancode,ev.pressed);
             if let Some(target)=key_observation.released_to {
-                send_target_input(clients,target,IN_KEY_UP,ev.scancode as i32,ev.mods as i32,0);
+                send_target_input(server,clients,target,IN_KEY_UP,ev.scancode as i32,ev.mods as i32,0,false);
             }
             if qs_open && ev.pressed && ev.scancode == SC_ESC {
                 qs_open = false;
@@ -1415,24 +1434,27 @@ fn run_desktop_session(
                 ShortcutAction::CloseWindow=>Some(settings::policy::Action::Close),ShortcutAction::MaximizeWindow=>Some(settings::policy::Action::Maximize),ShortcutAction::None=>None};
             if let Some(action)=action {desktop_actions::run(action,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});continue;}
 
-            if !ev.pressed || is_modifier_scancode(ev.scancode) {
+            let modifier_target_is_multi=keyboard_window(&wins,&z,current_ws)
+                .is_some_and(|wi|clients.iter().any(|c|c.owns_window(&wins[wi])
+                    && c.features&gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1!=0));
+            if !ev.pressed || (is_modifier_scancode(ev.scancode) && !modifier_target_is_multi) {
                 continue;
             }
             // Re-resolve after shortcuts have changed z/workspace. Negotiated
             // clients suppress held repeats that began in an earlier focus
             // scope; the legacy make-only stream remains unchanged.
-            sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
+            sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),ev.mods);
             if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
             if let Some(wi) = keyboard_window(&wins,&z,current_ws) {
                 if let Some(target) = wins[wi].target() {
-                    let lifecycle=clients.iter().find(|c|c.window_id==Some(target.id) && c.surface_key()==Some(target.surface)).is_some_and(|c|c.features&gui_protocol_v1::wire::FEATURE_INPUT_LIFECYCLE!=0);
+                    let lifecycle=clients.iter().find(|c|c.window_id==Some(target.id) && c.surface_key()==Some(target.surface)).is_some_and(|c|c.features&(gui_protocol_v1::wire::FEATURE_INPUT_LIFECYCLE|gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1)!=0);
                     if !lifecycle || keyboard_lifecycle.deliver_make(ev.scancode,target,key_observation.fresh) {
-                        send_target_input(clients,target,IN_KEY,ev.scancode as i32,ev.mods as i32,ev.ascii as u32);
+                        send_target_input(server,clients,target,IN_KEY,ev.scancode as i32,ev.mods as i32,ev.ascii as u32,!key_observation.fresh);
                     }
                 }
             }
         }
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
+        sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),pointer.modifiers);
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
         performance.finish(performance::Stage::Input, perf_input);
@@ -1442,7 +1464,7 @@ fn run_desktop_session(
             if let Some(ws)=rule.workspace {win.ws=ws;}
             if let Some(x)=rule.x {win.cx=x.clamp(ins.left,(bw as i32-ins.right-win.sw).max(ins.left));}
             if let Some(y)=rule.y {win.cy=y.clamp(ins.top+ly.title_h,(bh as i32-ins.bottom-win.sh).max(ins.top+ly.title_h));}
-            if rule.width.is_some()||rule.height.is_some() {reconfigure_client(server,clients,win.pid,
+            if rule.width.is_some()||rule.height.is_some() {reconfigure_client(server,clients,win,
                 rule.width.unwrap_or(win.sw).min(bw as i32)as u32,rule.height.unwrap_or(win.sh).min(bh as i32)as u32,1);}
             if let Some(floating)=rule.floating {win.lua_floating=floating;}
             if let Some(opacity)=rule.opacity {win.opacity=opacity;}
@@ -1591,7 +1613,7 @@ fn run_desktop_session(
                                 reconfigure_client(
                                     server,
                                     clients,
-                                    win.pid,
+                                    win,
                                     (rect.w - ly.border * 2) as u32,
                                     (rect.h - ly.title_h - ly.border * 2) as u32,
                                     1,
@@ -1657,7 +1679,7 @@ fn run_desktop_session(
         }
 
         // Policy/Lua commands may have changed focus after keyboard dispatch.
-        sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
+        sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),pointer.modifiers);
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
         if let Some(deadline) = pending_presentation.take() {
@@ -1856,6 +1878,7 @@ fn run_desktop_session(
         for c in clients.iter_mut(){c.dirty.clear();c.buffers.surface.copied=0;}
         let perf_done = performance.stamp();
         complete_desktop_frames(server,clients);
+        publish_surface_geometry(server,clients,&wins,&effects,animation_now);
         if transfers.tracing(){for client in clients.iter_mut().filter(|client|client.ready&&client.presented){
             let size=(client.surf_w,client.surf_h);
             if client.reported_size!=Some(size){
@@ -1877,7 +1900,7 @@ fn run_desktop_session(
             frame_start, render.frame_interval_ms / 2,
         ));
         let wait = frame_runtime::FrameWait { deadline, commit_wake_after, keyboard_check };
-        let visible = |pid| wins.iter().any(|w| w.pid == pid && w.alive && !w.minimized && w.ws == current_ws);
+        let visible = |window_id| wins.iter().any(|w| w.shell_id() == window_id && w.alive && !w.minimized && w.ws == current_ws);
         pointer.pending_key = frame_runtime::wait_for_frame(wait, visible, server, clients, &mut reload_requested, &mut notify_requests, &mut performance, transfers).unwrap_or_else(|error| {
             libdunit::println(&alloc::format!("gui_server: FAIL frame wait {}", error));
             libdunit::exit(1);
