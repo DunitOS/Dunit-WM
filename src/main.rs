@@ -27,6 +27,8 @@ mod performance;
 mod scanout_diagnostics;
 mod client_buffers;
 mod surface_image;
+use surface_image::WindowTarget;
+mod window_identity;
 mod damage_plan;
 mod damage_runtime;
 use protocol_runtime::*;
@@ -166,7 +168,7 @@ struct PointerSession {
     right: bool,
     relative: bool,
     captured_pid: Option<u32>,
-    keyboard: input_lifecycle::Lifecycle,
+    keyboard: input_lifecycle::Lifecycle<WindowTarget>,
     pending_key: Option<libdunit::KeyEvent>,
 }
 
@@ -549,7 +551,7 @@ fn run_desktop_session(
         // Idle pacing may already have drained an unmap. Do not revive its
         // old transfer focus/capture before this frame reconciles the Win.
         let mapped = |pid| clients.iter().any(|c| c.pid == pid && c.buffers.surface.frame.is_some() && !c.surface_lost);
-        transfers.input(keyboard_lifecycle.current().filter(|&pid| mapped(pid)),
+        transfers.input(legacy_target_pid(clients,keyboard_lifecycle.current()).filter(|&pid| mapped(pid)),
             pressed_win.filter(|&wi| wins[wi].alive && pointer.state.left() && mapped(wins[wi].pid))
                 .map(|wi| wins[wi].pid));
         for client in clients.iter(){transfers.peer(client.pid,client.features&gui_protocol_v1::wire::FEATURE_DATA_TRANSFER!=0);}
@@ -563,7 +565,7 @@ fn run_desktop_session(
             &mut pointer_modes, &mut effects, &mut session, &apps, animation_now) {
             last_lx = i32::MIN;
         }
-        transfers.input(keyboard_lifecycle.current(), pressed_win
+        transfers.input(legacy_target_pid(clients,keyboard_lifecycle.current()), pressed_win
             .filter(|&wi| wins[wi].alive && pointer.state.left()).map(|wi| wins[wi].pid));
 
         // Validate the entire reload candidate before replacing live state.
@@ -893,7 +895,8 @@ fn run_desktop_session(
         shell_clicks.clear();
         sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
-        pointer_modes.service(clients,if transfers.active().is_some()||drag.is_some(){None}else{keyboard_lifecycle.current()});
+        let pointer_focus = if transfers.active().is_some()||drag.is_some(){None}else{legacy_target_pid(clients,keyboard_lifecycle.current())};
+        pointer_modes.service(clients,pointer_focus);
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
         pointer_modes.state.bound(pointer_modes.bounds(&wins,(bw,bh)));
         let mut batch=frame_pacing::InputBatch::new();
@@ -1311,8 +1314,8 @@ fn run_desktop_session(
             sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
             if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
             let key_observation=keyboard_lifecycle.observe(ev.scancode,ev.pressed);
-            if let Some(pid)=key_observation.released_to {
-                send_input(clients,pid,IN_KEY_UP,ev.scancode as i32,ev.mods as i32,0);
+            if let Some(target)=key_observation.released_to {
+                send_target_input(clients,target,IN_KEY_UP,ev.scancode as i32,ev.mods as i32,0);
             }
             if qs_open && ev.pressed && ev.scancode == SC_ESC {
                 qs_open = false;
@@ -1421,10 +1424,11 @@ fn run_desktop_session(
             sync_keyboard_focus(&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open());
             if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
             if let Some(wi) = keyboard_window(&wins,&z,current_ws) {
-                let pid=wins[wi].pid;
-                let lifecycle=clients.iter().find(|c|c.pid==pid).is_some_and(|c|c.features&gui_protocol_v1::wire::FEATURE_INPUT_LIFECYCLE!=0);
-                if !lifecycle || keyboard_lifecycle.deliver_make(ev.scancode,pid,key_observation.fresh) {
-                    send_input(clients,pid,IN_KEY,ev.scancode as i32,ev.mods as i32,ev.ascii as u32);
+                if let Some(target) = wins[wi].target() {
+                    let lifecycle=clients.iter().find(|c|c.window_id==Some(target.id) && c.surface_key()==Some(target.surface)).is_some_and(|c|c.features&gui_protocol_v1::wire::FEATURE_INPUT_LIFECYCLE!=0);
+                    if !lifecycle || keyboard_lifecycle.deliver_make(ev.scancode,target,key_observation.fresh) {
+                        send_target_input(clients,target,IN_KEY,ev.scancode as i32,ev.mods as i32,ev.ascii as u32);
+                    }
                 }
             }
         }
@@ -1661,7 +1665,7 @@ fn run_desktop_session(
             // The next pass reconciles fresh client buffers at the existing deadline.
             previous_animation_time = animation_now;
             performance.finish_input_work(frame_start);
-            transfers.input(keyboard_lifecycle.current(), pressed_win.filter(|i| wins[*i].alive && pointer.state.left()).map(|i| wins[i].pid));
+            transfers.input(legacy_target_pid(clients,keyboard_lifecycle.current()), pressed_win.filter(|i| wins[*i].alive && pointer.state.left()).map(|i| wins[i].pid));
             transfers.flush();
             let wait = frame_runtime::FrameWait { deadline, commit_wake_after: None, keyboard_check: None };
             let _ = frame_runtime::wait_for_frame(wait, |_| false, server, clients, &mut reload_requested, &mut notify_requests, &mut performance, transfers).unwrap_or_else(|error| {
@@ -1862,7 +1866,7 @@ fn run_desktop_session(
         performance.finish(performance::Stage::FrameDone,perf_done);
         previous_animation_time = animation_now;
         performance.finish_work(frame_start, render.frame_interval_ms);
-        transfers.input(keyboard_lifecycle.current(),pressed_win.filter(|i|wins[*i].alive&&pointer.state.left()).map(|i|wins[i].pid));
+        transfers.input(legacy_target_pid(clients,keyboard_lifecycle.current()),pressed_win.filter(|i|wins[*i].alive&&pointer.state.left()).map(|i|wins[i].pid));
         transfers.flush();
         let deadline=frame_pacing::FrameDeadline::new(frame_start,render.frame_interval_ms);
         let presented = !matches!(composition, damage_runtime::Composition::Idle);

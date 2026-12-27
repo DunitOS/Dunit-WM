@@ -15,6 +15,44 @@ impl SurfaceKey {
     }
 }
 
+/// A shell slot plus its current authenticated native object. The shell
+/// slot persists over a legacy remap; the native object can change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WindowTarget {
+    pub(crate) id: crate::window_identity::WindowId,
+    pub(crate) surface: SurfaceKey,
+}
+#[cfg(test)]
+#[path = "window_identity.rs"]
+mod window_identity;
+#[cfg(test)]
+#[path = "input_lifecycle.rs"]
+mod input_lifecycle;
+#[cfg(test)]
+#[test]
+fn same_peer_sibling_focus_and_retired_slot_do_not_inherit_held_keys() {
+    use input_lifecycle::Lifecycle;
+    let ids = window_identity::IdSource::new();
+    let a = WindowTarget { id: ids.allocate().unwrap(), surface: SurfaceKey::new(1,7).unwrap() };
+    let b = WindowTarget { id: ids.allocate().unwrap(), surface: SurfaceKey::new(1,8).unwrap() };
+    let recreated = WindowTarget { id: a.id, surface: SurfaceKey::new(1,9).unwrap() };
+    let mut lifecycle = Lifecycle::new();
+    lifecycle.focus(Some(a));
+    let event = lifecycle.observe(31,true);
+    assert!(lifecycle.deliver_make(31,a,event.fresh));
+    lifecycle.focus(Some(b));
+    let event = lifecycle.observe(31,true);
+    assert!(!lifecycle.deliver_make(31,b,event.fresh));
+    lifecycle.focus(None); // retire the previous surface before a remap
+    lifecycle.focus(Some(recreated));
+    let event = lifecycle.observe(31,true);
+    assert!(!lifecycle.deliver_make(31,recreated,event.fresh));
+    assert_eq!(lifecycle.observe(31,false).released_to,None);
+    let event = lifecycle.observe(31,true);
+    assert!(lifecycle.deliver_make(31,recreated,event.fresh));
+    assert_eq!(lifecycle.observe(31,false).released_to,Some(recreated));
+}
+
 pub struct SurfaceImage {
     key: Option<SurfaceKey>,
     pixels: Vec<u32>,

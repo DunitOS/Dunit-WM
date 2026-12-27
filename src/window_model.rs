@@ -280,6 +280,8 @@ pub(super) struct Motion {
 
 #[derive(Clone)]
 pub(super) struct Win {
+    pub(super) id: crate::window_identity::WindowId,
+    pub(super) surface: Option<crate::surface_image::SurfaceKey>,
     pub(super) motion: Option<Motion>,
     pub(super) pid: u32,
     pub(super) lua_floating: bool,
@@ -335,9 +337,14 @@ pub(super) struct Win {
 }
 
 impl Win {
-    pub(super) fn from_client(client: &ClientState, origin: (i32, i32), ly: &Layout, now: u64, ws: usize) -> Self {
+    pub(super) fn target(&self) -> Option<WindowTarget> {
+        self.alive.then_some(WindowTarget { id: self.id, surface: self.surface? })
+    }
+
+    pub(super) fn from_client(client: &ClientState, id: crate::window_identity::WindowId, origin: (i32, i32), ly: &Layout, now: u64, ws: usize) -> Self {
         let (sw, sh) = (client.surf_w as i32, client.surf_h as i32);
         Self {
+            id, surface: client.surface_key(),
             pid: client.pid, cx: origin.0, cy: origin.1, sw, sh,
             surface_w: sw, surface_h: sh, desired_size: None,
             buf_ptr: client.buf_ptr, buf_size: client.buf_size, alive: true,

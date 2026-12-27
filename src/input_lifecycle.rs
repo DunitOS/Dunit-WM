@@ -1,37 +1,43 @@
 //! Keyboard focus and physical-key ownership, independent of native transport.
 //! Repeats of a held key cannot become a fresh press in another focus scope.
+extern crate alloc;
+use alloc::vec::Vec;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FocusChange {
-    pub previous: Option<u32>,
-    pub current: Option<u32>,
+pub(crate) struct FocusChange<T> {
+    pub previous: Option<T>,
+    pub current: Option<T>,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct KeyObservation {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeyObservation<T> {
     pub fresh: bool,
-    pub released_to: Option<u32>,
+    pub released_to: Option<T>,
 }
-pub(crate) struct Lifecycle {
-    focused: Option<u32>,
+impl<T> Default for KeyObservation<T> {
+    fn default() -> Self { Self { fresh: false, released_to: None } }
+}
+pub(crate) struct Lifecycle<T> {
+    focused: Option<T>,
     held: [bool; 128],
-    owners: [Option<u32>; 128],
+    // Fixed 128 slots, allocated off the tight native compositor stack.
+    owners: Vec<Option<T>>,
     cancelled: [bool; 128],
 }
-impl Default for Lifecycle {
+impl<T: Copy + Eq> Default for Lifecycle<T> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl Lifecycle {
-    pub const fn new() -> Self {
+impl<T: Copy + Eq> Lifecycle<T> {
+    pub fn new() -> Self {
         Self {
             focused: None,
             held: [false; 128],
-            owners: [None; 128],
+            owners: alloc::vec![None; 128],
             cancelled: [false; 128],
         }
     }
-    pub fn current(&self)->Option<u32>{self.focused}
-    pub fn focus(&mut self, next: Option<u32>) -> Option<FocusChange> {
+    pub fn current(&self)->Option<T>{self.focused}
+    pub fn focus(&mut self, next: Option<T>) -> Option<FocusChange<T>> {
         if next == self.focused {
             return None;
         }
@@ -49,7 +55,7 @@ impl Lifecycle {
     }
     /// Observe every make/break, including compositor-owned shortcuts. An
     /// intercepted make stays held without an owner until its physical break.
-    pub fn observe(&mut self, scancode: u8, pressed: bool) -> KeyObservation {
+    pub fn observe(&mut self, scancode: u8, pressed: bool) -> KeyObservation<T> {
         let index = scancode as usize;
         if index >= self.held.len() {
             return KeyObservation::default();
@@ -69,7 +75,7 @@ impl Lifecycle {
             self.held[index] = false;
             let owner = self.owners[index].take();
             let released_to =
-                owner.filter(|pid| !self.cancelled[index] && self.focused == Some(*pid));
+                owner.filter(|target| !self.cancelled[index] && self.focused == Some(*target));
             self.cancelled[index] = false;
             KeyObservation {
                 fresh: false,
@@ -79,19 +85,19 @@ impl Lifecycle {
     }
     /// Called only for a make actually eligible for a negotiated client. Legacy
     /// clients continue to receive their existing make stream independently.
-    pub fn deliver_make(&mut self, scancode: u8, pid: u32, fresh: bool) -> bool {
+    pub fn deliver_make(&mut self, scancode: u8, target: T, fresh: bool) -> bool {
         let index = scancode as usize;
         if index >= self.held.len()
-            || self.focused != Some(pid)
+            || self.focused != Some(target)
             || !self.held[index]
             || self.cancelled[index]
         {
             return false;
         }
         if fresh {
-            self.owners[index] = Some(pid);
+            self.owners[index] = Some(target);
         }
-        self.owners[index] == Some(pid)
+        self.owners[index] == Some(target)
     }
 }
 #[cfg(test)]

@@ -93,7 +93,7 @@ pub(super) fn reconcile_surfaces(
     pressed_win: &mut Option<usize>,
     input_focus: &mut Option<usize>,
     switcher: &mut Switcher,
-    keyboard: &mut crate::input_lifecycle::Lifecycle,
+    keyboard: &mut crate::input_lifecycle::Lifecycle<WindowTarget>,
     pointer_modes: &mut crate::pointer_runtime::Runtime,
     effects: &mut crate::window_effects::Effects,
     session: &mut Session,
@@ -103,12 +103,13 @@ pub(super) fn reconcile_surfaces(
     let mut reset_motion = false;
     for ci in 0..clients.len() {
         let pid = clients[ci].pid;
-        let window = wins.iter().position(|w| w.pid == pid);
+        let window = wins.iter().position(|w| Some(w.id) == clients[ci].window_id);
         if core::mem::take(&mut clients[ci].surface_lost) {
             if let Some(wi) = window {
                 if wins[wi].alive {
                     clients[ci].surface_suspended = true;
                     wins[wi].alive = false;
+                    wins[wi].surface = None;
                     wins[wi].buf_ptr = core::ptr::null();
                     wins[wi].buf_size = 0;
                     wins[wi].motion = None;
@@ -141,13 +142,14 @@ pub(super) fn reconcile_surfaces(
                 if *input_focus == Some(wi) { *input_focus = None; }
                 reset_motion |= had_pointer || owned_mode;
             }
-            if keyboard.current() == Some(pid) {
+            if keyboard.current().is_some_and(|target| Some(target.id) == clients[ci].window_id) {
                 keyboard.focus(None);
                 send_retired_input(&clients[ci], IN_FOCUS_OUT, 0, 0, 0);
             }
         }
         if clients[ci].surface_suspended && clients[ci].ready && !clients[ci].buf_ptr.is_null() {
             if let Some(wi) = window {
+                wins[wi].surface = clients[ci].surface_key();
                 wins[wi].alive = true;
                 // Give a fresh native view its own Lua/animation generation.
                 wins[wi].born = now.max(wins[wi].born.saturating_add(1));
@@ -217,9 +219,10 @@ impl Environment<'_> {
                     (bh as i32 - ins.bottom - sh - ly.border).max(ins.top + ly.title_h + ly.border),
                 );
             }
+            let Some(id) = clients[i].window_identity() else { continue; };
             z.push(wins.len());
             wins.push(Win::from_client(
-                &clients[i],
+                &clients[i], id,
                 (cx, cy),
                 &ly,
                 animation_epoch,
@@ -324,7 +327,7 @@ impl Environment<'_> {
             if !w.alive {
                 continue;
             }
-            if let Some(c) = clients.iter().find(|c| c.pid == w.pid) {
+            if let Some(c) = clients.iter().find(|c| Some(w.id) == c.window_id && w.surface.is_some() && w.surface == c.surface_key() && !c.surface_lost) {
                 w.buf_ptr = c.buf_ptr;
                 w.buf_size = c.buf_size;
                 w.surface_w = c.surf_w as i32;
@@ -341,6 +344,9 @@ impl Environment<'_> {
                 }
                 w.format = c.format;
                 w.buf_seq = c.buf_seq;
+            } else {
+                w.buf_ptr = core::ptr::null();
+                w.buf_size = 0;
             }
         }
 
@@ -378,9 +384,10 @@ impl Environment<'_> {
                     (bh as i32 - ins.bottom - sh - ly.border).max(ins.top + ly.title_h + ly.border),
                 );
             }
+            let Some(id) = clients[i].window_identity() else { continue; };
             let wi = wins.len();
             wins.push(Win::from_client(
-                &clients[i],
+                &clients[i], id,
                 (cx, cy),
                 &ly,
                 animation_now,

@@ -437,6 +437,21 @@ pub(super) fn send_retired_input(client: &ClientState, kind: u8, x: i32, y: i32,
     }
 }
 
+/// Resolve an alive shell window and the exact authenticated protocol object
+/// before translating to the legacy single-surface PID sideband transport.
+pub(super) fn legacy_target_pid(clients: &[ClientState], target: Option<WindowTarget>) -> Option<u32> {
+    let target = target?;
+    clients.iter().find(|c| c.window_id == Some(target.id)
+        && c.surface_key() == Some(target.surface)
+        && !c.surface_lost && c.buffers.surface.frame.is_some()).map(|c| c.pid)
+}
+pub(super) fn send_target_input(clients: &mut [ClientState], target: WindowTarget,
+                                kind: u8, x: i32, y: i32, value: u32) {
+    if let Some(pid) = legacy_target_pid(clients, Some(target)) {
+        send_input(clients, pid, kind, x, y, value);
+    }
+}
+
 /// Send one input control message to a client.
 pub(super) fn send_input(clients: &mut [ClientState], pid: u32, kind: u8, lx: i32, ly: i32, button: u32) {
     let input = gui_protocol_v1::control::Input {
@@ -474,6 +489,7 @@ pub(super) fn is_modifier_scancode(sc: u8) -> bool {
 
 /// Per-client compositing state held by the multi-client server loop.
 pub(super) struct ClientState {
+    pub(super) window_id: Option<crate::window_identity::WindowId>,
     pub(super) pid: u32,
     pub(super) conn: gui_protocol_v1::server::ConnId,
     pub(super) features: u64,
@@ -522,6 +538,7 @@ pub(super) struct ClientState {
 impl ClientState {
     const fn empty() -> ClientState {
         ClientState {
+            window_id: None,
             pid: 0,
             conn: 0,
             features: 0,
@@ -551,6 +568,19 @@ impl ClientState {
             app: 0xFF,
             ws: 0,
         }
+    }
+
+    /// Reuse the shell slot over a legacy surface recreation or display-mode change.
+    /// No identity is allocated before the peer has a valid accepted image.
+    pub(super) fn window_identity(&mut self) -> Option<crate::window_identity::WindowId> {
+        if self.window_id.is_none() {
+            self.window_id = crate::window_identity::WindowId::allocate();
+        }
+        self.window_id
+    }
+
+    pub(super) fn surface_key(&self) -> Option<crate::surface_image::SurfaceKey> {
+        crate::surface_image::SurfaceKey::new(self.conn,self.surface)
     }
 
     fn lose_surface(&mut self) {
@@ -966,7 +996,7 @@ pub(super) fn keyboard_window(wins: &[Win], z: &[usize], workspace: usize) -> Op
 /// Keep OUT before IN and both before the next input to a newly focused client.
 pub(super) fn sync_keyboard_focus(
     pointer_modes:&mut pointer_runtime::Runtime,
-    lifecycle: &mut crate::input_lifecycle::Lifecycle,
+    lifecycle: &mut crate::input_lifecycle::Lifecycle<WindowTarget>,
     clients: &mut [ClientState],
     wins: &[Win],
     z: &[usize],
@@ -976,15 +1006,16 @@ pub(super) fn sync_keyboard_focus(
     let next = if blocked {
         None
     } else {
-        keyboard_window(wins, z, workspace).map(|i| wins[i].pid)
+        keyboard_window(wins, z, workspace).and_then(|i| wins[i].target())
     };
-    pointer_modes.reconcile(clients,next);
+    let legacy_pid = legacy_target_pid(clients,next);
+    pointer_modes.reconcile(clients,legacy_pid);
     if let Some(change) = lifecycle.focus(next) {
-        if let Some(pid) = change.previous {
-            send_input(clients, pid, IN_FOCUS_OUT, 0, 0, 0);
+        if let Some(target) = change.previous {
+            send_target_input(clients, target, IN_FOCUS_OUT, 0, 0, 0);
         }
-        if let Some(pid) = change.current {
-            send_input(clients, pid, IN_FOCUS_IN, 0, 0, 0);
+        if let Some(target) = change.current {
+            send_target_input(clients, target, IN_FOCUS_IN, 0, 0, 0);
         }
     }
 }
