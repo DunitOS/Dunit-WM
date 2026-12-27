@@ -261,3 +261,31 @@ fn measure_repeated_small_card_cpu_path(){
     base_ns.sort_unstable();memo_ns.sort_unstable();
     println!("[GLASS-CACHE-HOST] 800 repeats baseline median={}ns p95={}ns cache median={}ns p95={}ns; exact pixels",base_ns[400],base_ns[760],memo_ns[400],memo_ns[760]);
 }
+
+#[test]
+fn titlebar_glass_only_rounds_top_and_has_no_lower_rim() {
+    use dunit_render::liquid_glass::{refract_open_bottom,glint_open_bottom};
+    use dunit_render::raster::RR_TOP;
+    let (w,h)=(144,90);let r=(20,15,100,32);let radius=14;
+    let source=backdrop(w,h);let mut open=source.clone();let mut closed=source.clone();
+    let mut a=vec![];let mut b=vec![];
+    let glass=Material::new(14,12,180);
+    assert!(refract_open_bottom(&mut open,w,h,r,radius,glass,0,0,&mut a,&mut b));
+    assert!(refract(&mut closed,w,h,r,radius,glass,0,0,&mut a,&mut b));
+    let idx=|x:usize,y:usize|y*w+x;
+    assert_ne!(open[idx(65,16)],source[idx(65,16)]);
+    assert_eq!(open[idx(65,46)],source[idx(65,46)],"joined bottom has no vertical lens");
+    assert_ne!(closed[idx(65,46)],source[idx(65,46)],"control: closed body refracts lower edge");
+    assert_ne!(open[idx(20,46)],source[idx(20,46)],"square lower corner receives side lens");
+    assert_eq!(closed[idx(20,46)],source[idx(20,46)],"control: closed rounded corner is clipped");
+    let plain=vec![0xff445566;w*h];let mut rim=plain.clone();
+    glint_open_bottom(&mut rim,w,h,r,radius,glass);
+    assert_ne!(rim[idx(65,15)],plain[idx(65,15)]);
+    assert_eq!(rim[idx(65,46)],plain[idx(65,46)],"straight seam has no specular line");
+    for y in 0..h as i32{for x in 0..w as i32{
+        if x<r.0||y<r.1||x>=r.0+r.2||y>=r.1+r.3||rr_cov(x,y,r.0,r.1,r.2,r.3,radius,RR_TOP)==0{
+            assert_eq!(rim[idx(x as usize,y as usize)],plain[idx(x as usize,y as usize)]);
+            assert_eq!(open[idx(x as usize,y as usize)],source[idx(x as usize,y as usize)]);
+        }
+    }}
+}

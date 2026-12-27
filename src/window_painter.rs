@@ -160,9 +160,10 @@ pub fn paint_with_blur_cache(
         // Real refraction samples the scene already composited behind this
         // window. No pre-rendered texture or fake semi-transparent swatch.
         let radius = fx.corner_radius.min(w.title_h / 2).max(0);
-        glass_backdrop(back, bw, bh, title, radius,
+        let _ = dunit_render::liquid_glass::refract_open_bottom(
+            back, bw, bh, title, radius, crate::liquid_glass::Material::from_style(glass),
             if fx.blur { glass.blur_radius(fx.blur_radius) } else { 0 },
-            fx.blur_iters, glass, blur_a, blur_b);
+            fx.blur_iters, blur_a, blur_b);
         title_alpha = a * skin.title_glass_alpha / 255;
     }
     fill_rrect_grad(
@@ -180,8 +181,9 @@ pub fn paint_with_blur_cache(
         title_alpha,
     );
     if let Some(glass) = title_glass {
-        glass_specular(back, bw, bh, title,
-            fx.corner_radius.min(w.title_h / 2).max(0), glass);
+        dunit_render::liquid_glass::glint_open_bottom(back, bw, bh, title,
+            fx.corner_radius.min(w.title_h / 2).max(0),
+            crate::liquid_glass::Material::from_style(glass));
     }
     for (role, color) in [(0, theme.close), (1, theme.minimize), (2, theme.maximize)] {
         let (x, y, size, _) = w.control_rect(role, skin);
