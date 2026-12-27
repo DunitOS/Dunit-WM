@@ -299,7 +299,7 @@ impl Cache {
                 opaque: !(v.effects.round_window_content && v.effects.corner_radius > 0) && w.format == FORMAT_XRGB8888 && v.alpha == 255 && valid_image,
             };
             if let Some(client) = clients.iter().find(|client| client.pid == w.pid) {
-                if client.buffers.frame.is_some_and(|f| f.damage.continuous) {
+                if client.buffers.surface.frame.is_some_and(|f| f.damage.continuous) {
                     stable = false;
                 }
                 for &rect in client.dirty.rects() {
@@ -490,7 +490,7 @@ impl Cache {
         self.cursor_visible = c.cursor_visible;
         self.cursor_shape = c.cursor_shape;
         if p.pixels > 0 && (c.trace || performance.collecting()) {
-            let texture: u64 = clients.iter().map(|c| c.buffers.copied).sum();
+            let texture: u64 = clients.iter().map(|c| c.buffers.surface.copied).sum();
             performance.partial_present(texture);
             if c.trace {
                 libdunit::println(&alloc::format!(

@@ -2,6 +2,7 @@
 //! texture. Only the reference server's accepted committed frame selects pixels.
 use alloc::vec::Vec;
 use gui_protocol_v1::{frame::Frame, server::Server};
+use crate::surface_image::{SurfaceImage, SurfaceKey};
 
 struct Mapping {
     object: u64,
@@ -14,22 +15,14 @@ impl Drop for Mapping {
         libdunit::shared_buffer::release(self.handle, self.address, self.bytes);
     }
 }
-pub struct Buffers {
+/// Imported mappings belong to an authenticated connection, never a surface.
+pub struct ConnectionImports {
     announced: Option<Mapping>,
     imports: Vec<Mapping>,
-    pixels: Vec<u32>,
-    pub frame: Option<Frame>,
-    pub copied: u64,
 }
-impl Buffers {
+impl ConnectionImports {
     pub const fn new() -> Self {
-        Self {
-            announced: None,
-            imports: Vec::new(),
-            pixels: Vec::new(),
-            frame: None,
-            copied: 0,
-        }
+        Self { announced: None, imports: Vec::new() }
     }
     pub fn announce(&mut self, object: u64, handle: u32) {
         if self.imports.iter().any(|m| m.handle == handle)
@@ -72,57 +65,45 @@ impl Buffers {
     pub fn clear(&mut self) {
         self.announced = None;
         self.imports.clear();
-        self.frame = None;
-        self.pixels.clear();
-    }
-    pub fn sync(&mut self, server: &Server, conn: u32, surface: u64) -> Result<(), &'static str> {
-        let Some(frame) = server.frame(conn, surface) else {
-            self.frame = None;
-            return Ok(());
-        };
-        let changed = self.frame.map_or(true, |old| {
-            old.commit != frame.commit || old.buffer != frame.buffer
-        });
-        if !changed && !frame.damage.continuous {
-            return Ok(());
-        }
-        let Some(mapping) = self.imports.iter().find(|m| m.object == frame.buffer) else {
-            return Err("missing mapping");
-        };
-        let count = frame.width as usize * frame.height as usize;
-        let full = self.frame.map_or(true, |old| {
-            old.width != frame.width || old.height != frame.height || old.format != frame.format
-        });
-        if self.pixels.len() != count {
-            if self
-                .pixels
-                .try_reserve(count.saturating_sub(self.pixels.len()))
-                .is_err()
-            {
-                return Err("pixels reserve failed");
-            }
-            self.pixels.resize(count, 0);
-        }
-        let source =
-            unsafe { core::slice::from_raw_parts(mapping.address as *const u8, mapping.bytes) };
-        let Some(copied) = frame.copy_into(source, &mut self.pixels, full) else {
-            return Err("frame copy_into invalid");
-        };
-        self.copied = self.copied.saturating_add(copied);
-        self.frame = Some(frame);
-        Ok(())
-    }
-    pub fn image(&self) -> (*const u8, usize) {
-        if self.frame.is_none() {
-            (core::ptr::null(), 0)
-        } else {
-            (self.pixels.as_ptr() as *const u8, self.pixels.len() * 4)
-        }
     }
 
+    fn bytes(&self, object: u64) -> Option<&[u8]> {
+        self.imports.iter().find(|m| m.object == object).map(|mapping|
+            unsafe { core::slice::from_raw_parts(mapping.address as *const u8, mapping.bytes) })
+    }
+
+    fn handle(&self, object: u64) -> Option<u32> {
+        self.imports.iter().find(|m| m.object == object).map(|m| m.handle)
+    }
+}
+
+/// Compatibility binding: exactly one SurfaceImage for the old negotiated
+/// single-surface client. No multi-surface feature is advertised by this step.
+/// Next stage keeps ConnectionImports at the peer and moves SurfaceImage into
+/// each native window/surface record.
+pub struct Buffers {
+    imports: ConnectionImports,
+    pub surface: SurfaceImage,
+}
+impl Buffers {
+    pub const fn new() -> Self {
+        Self { imports: ConnectionImports::new(), surface: SurfaceImage::new() }
+    }
+    pub fn announce(&mut self, object: u64, handle: u32) { self.imports.announce(object,handle); }
+    pub fn capability(&self, object: u64) -> Option<u64> { self.imports.capability(object) }
+    pub fn import(&mut self, object: u64, accepted: bool) { self.imports.import(object,accepted); }
+    pub fn destroy(&mut self, object: u64) { self.imports.destroy(object); }
+    pub fn clear(&mut self) {
+        self.imports.clear();
+        self.surface.clear();
+    }
+    pub fn sync(&mut self, server: &Server, conn: u32, surface: u64) -> Result<(), &'static str> {
+        let imports = &self.imports;
+        self.surface.sync(SurfaceKey::new(conn,surface), server.frame(conn,surface), |object| imports.bytes(object))
+    }
+    pub fn image(&self) -> (*const u8, usize) { self.surface.image() }
     pub fn active_shared(&self) -> Option<(u32, Frame)> {
-        let frame = self.frame?;
-        let mapping = self.imports.iter().find(|m| m.object == frame.buffer)?;
-        Some((mapping.handle, frame))
+        let frame = self.surface.frame?;
+        Some((self.imports.handle(frame.buffer)?,frame))
     }
 }

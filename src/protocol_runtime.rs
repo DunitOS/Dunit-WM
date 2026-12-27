@@ -447,7 +447,7 @@ pub(super) fn send_input(clients: &mut [ClientState], pid: u32, kind: u8, lx: i3
     };
     let Some(client) = clients.iter_mut().find(|c| c.pid == pid) else { return; };
     let Some(input)=input.for_features(client.features) else {return;};
-    if client.buffers.frame.is_none() {
+    if client.buffers.surface.frame.is_none() {
         // An unmapped surface has no pointer/key target, but close still needs
         // to terminate an idle client without waiting for a remap.
         if matches!(kind,IN_QUIT|IN_FOCUS_OUT|gui_protocol_v1::control::IN_POINTER_MODE) {
@@ -641,7 +641,7 @@ pub(super) fn handle_client_payload(
     // A disconnected or fatally closed active connection cannot recommit.
     // Retire its mappings now, not only when the process later exits.
     if was_active && server.negotiated_features(c.conn).is_none() {
-        if c.buffers.frame.is_some() { c.lose_surface(); }
+        if c.buffers.surface.frame.is_some() { c.lose_surface(); }
         c.buffers.clear();
         c.surface=0;
         c.configure_queue.retire();
@@ -673,15 +673,16 @@ pub(super) fn send_screen_updates(server: &mut Server, clients: &mut [ClientStat
 
 
 pub(super) fn refresh_client(server:&Server,c:&mut ClientState) {
-    let old=c.buffers.frame.map(|f|f.commit);
+    let old=c.buffers.surface.frame.map(|f|f.commit);
     if let Err(reason) = c.buffers.sync(server, c.conn, c.surface) {
         libdunit::println(&alloc::format!("gui_server: FAIL committed image binding ({})", reason));
+        if old.is_some() { c.lose_surface(); }
         c.buf_ptr = core::ptr::null();
         c.buf_size = 0;
         return;
     }
     (c.buf_ptr,c.buf_size)=c.buffers.image();
-    if let Some(frame)=c.buffers.frame {
+    if let Some(frame)=c.buffers.surface.frame {
         if old!=Some(frame.commit) || frame.damage.continuous {
             c.buf_seq = c.buf_seq.wrapping_add(1);
             c.dirty.record(frame.width, frame.height,
@@ -944,12 +945,12 @@ pub(super) fn complete_desktop_frames(server: &mut Server, clients: &mut [Client
     }
     // Callback-free commits also finish composition; never make resizing
     // depend on the client having requested a FRAME_DONE notification.
-    for c in clients.iter_mut().filter(|c| c.win_created && c.buffers.frame.is_some()) {
+    for c in clients.iter_mut().filter(|c| c.win_created && c.buffers.surface.frame.is_some()) {
         c.presented = true;
         for input in c.pending_inputs.drain(..) {
             libdunit::ipc_send(c.pid, &input.encode());
         }
-        if let Some(frame)=c.buffers.frame {
+        if let Some(frame)=c.buffers.surface.frame {
             c.configure_queue.presented(c.surface,frame.commit);
         }
         send_pending_config(server,c);

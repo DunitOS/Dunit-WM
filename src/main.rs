@@ -26,6 +26,7 @@ mod frame_runtime;
 mod performance;
 mod scanout_diagnostics;
 mod client_buffers;
+mod surface_image;
 mod damage_plan;
 mod damage_runtime;
 use protocol_runtime::*;
@@ -547,7 +548,7 @@ fn run_desktop_session(
         let perf_pump = performance.stamp();
         // Idle pacing may already have drained an unmap. Do not revive its
         // old transfer focus/capture before this frame reconciles the Win.
-        let mapped = |pid| clients.iter().any(|c| c.pid == pid && c.buffers.frame.is_some() && !c.surface_lost);
+        let mapped = |pid| clients.iter().any(|c| c.pid == pid && c.buffers.surface.frame.is_some() && !c.surface_lost);
         transfers.input(keyboard_lifecycle.current().filter(|&pid| mapped(pid)),
             pressed_win.filter(|&wi| wins[wi].alive && pointer.state.left() && mapped(wins[wi].pid))
                 .map(|wi| wins[wi].pid));
@@ -1848,7 +1849,7 @@ fn run_desktop_session(
         performance.finish_compose(perf_compose);
         performance.scanout_frame(overlay_open, cursor_updated, direct,
             !matches!(composition, damage_runtime::Composition::Idle));
-        for c in clients.iter_mut(){c.dirty.clear();c.buffers.copied=0;}
+        for c in clients.iter_mut(){c.dirty.clear();c.buffers.surface.copied=0;}
         let perf_done = performance.stamp();
         complete_desktop_frames(server,clients);
         if transfers.tracing(){for client in clients.iter_mut().filter(|client|client.ready&&client.presented){
