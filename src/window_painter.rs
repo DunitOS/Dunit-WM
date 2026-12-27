@@ -130,7 +130,16 @@ pub fn paint_with_blur_cache(
     // nor clobber the background under translucent ARGB clients.
     let want = (w.surface_w as usize).saturating_mul(w.surface_h as usize);
     let has_content = !w.buf_ptr.is_null() && want > 0 && want * 4 <= w.buf_size;
-    let cutout = has_content.then_some((w.cx, w.cy, w.sw, w.sh));
+    let title = (w.cx, w.cy - w.title_h, w.sw, w.title_h);
+    let title_glass = skin.title_glass().filter(|_| w.title_h > 0 && w.sw > 0 && a > 0);
+    // For material-owned chrome, leave the original titlebar backdrop intact
+    // while drawing the frame. The title and client are contiguous, so one
+    // cutout covers their combined rectangle. Never sample an opaque frame.
+    let cutout = if title_glass.is_some() {
+        Some((title.0, title.1, title.2, title.3 + if has_content { w.sh } else { 0 }))
+    } else {
+        has_content.then_some((w.cx, w.cy, w.sw, w.sh))
+    };
     fill_rrect_grad_cutout(
         back,
         bw,
@@ -146,20 +155,34 @@ pub fn paint_with_blur_cache(
         a,
         cutout,
     );
+    let mut title_alpha = a;
+    if let Some(glass) = title_glass {
+        // Real refraction samples the scene already composited behind this
+        // window. No pre-rendered texture or fake semi-transparent swatch.
+        let radius = fx.corner_radius.min(w.title_h / 2).max(0);
+        glass_backdrop(back, bw, bh, title, radius,
+            if fx.blur { glass.blur_radius(fx.blur_radius) } else { 0 },
+            fx.blur_iters, glass, blur_a, blur_b);
+        title_alpha = a * skin.title_glass_alpha / 255;
+    }
     fill_rrect_grad(
         back,
         bw,
         bh,
-        w.cx,
-        w.cy - w.title_h,
-        w.sw,
-        w.title_h,
+        title.0,
+        title.1,
+        title.2,
+        title.3,
         fx.corner_radius,
         RR_TOP,
         shade(tcol, skin.title_gradient_top),
         shade(tcol, skin.title_gradient_bottom),
-        a,
+        title_alpha,
     );
+    if let Some(glass) = title_glass {
+        glass_specular(back, bw, bh, title,
+            fx.corner_radius.min(w.title_h / 2).max(0), glass);
+    }
     for (role, color) in [(0, theme.close), (1, theme.minimize), (2, theme.maximize)] {
         let (x, y, size, _) = w.control_rect(role, skin);
         let radius = if w.traffic_lights {
