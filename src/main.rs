@@ -30,6 +30,13 @@ mod damage_plan;
 mod damage_runtime;
 use protocol_runtime::*;
 mod cursor;
+impl From<window_gesture::ResizeDirection> for cursor::Shape {
+    fn from(value:window_gesture::ResizeDirection)->Self {
+        use window_gesture::ResizeDirection as D;
+        match value{D::Arrow=>Self::Arrow,D::Horizontal=>Self::Horizontal,D::Vertical=>Self::Vertical,D::DownRight=>Self::DownRight,D::DownLeft=>Self::DownLeft}
+    }
+}
+
 mod gpu_scanout;
 mod gpu_scanout_damage;
 mod drawing;
@@ -397,6 +404,7 @@ fn run_desktop_session(
     let mut prev_left = pointer.left;
     let mut prev_right = pointer.right;
     let mut drag: Option<Capture> = None;
+    let resize_cursors = cursor::ResizeCursors::new();
     let mut pressed_win = pointer.captured_pid.and_then(|pid|
         wins.iter().position(|w| w.alive && w.pid == pid));
     let mut input_focus: Option<usize> = None; // window under the pointer
@@ -1672,7 +1680,23 @@ fn run_desktop_session(
             ||(menu_closed_at!=0&&animation_now.saturating_sub(menu_closed_at)<damage_duration as u64)
             ||animation::progress(animation_now,ws_switch_tick,damage_duration,lua_ease_out)<255
             ||desktop_tracks.animating(animation_now)||desktop_motion::changed(&workspace_damage_view,bw,bh);
-        scanout.sync_cursor(&shell.cursor, skin.cursor_colors());
+        let cursor_shape = if pointer_modes.hidden() {cursor::Shape::Arrow}
+            else if let Some(Capture::Resize{edges,..})=drag {cursor::Shape::from(edges.cursor())}
+            else if drag.is_none() && !menu_open && !menu_was_open && !qs_open && !switcher.active
+                && !shell.commands_open() && !shell.contains(mx,my) && transfers.active().is_none() {
+                z.iter().rev().copied().find(|&wi| {
+                    wins[wi].alive && wins[wi].ws == current_ws && !wins[wi].minimized
+                    && !effects.covers(wins[wi].pid,animation_now)
+                    && window_painter::accepts_point(&effects,&wins[wi],animation_now,&theme,&fx,wx,wy,false)
+                }).and_then(|wi| {
+                    let win=&wins[wi];
+                    let visual=effects.input_geometry(win,animation_now);
+                    if visual.in_close(wx,wy,&skin) || visual.in_min(wx,wy,&skin) || visual.in_max(wx,wy,&skin) {None}
+                    else {visual.resize_edges(wx,wy,&skin)}
+                }).map(|edges|cursor::Shape::from(edges.cursor())).unwrap_or_default()
+            } else {cursor::Shape::Arrow};
+        let selected_cursor=resize_cursors.get(cursor_shape,&shell.cursor);
+        scanout.sync_cursor(selected_cursor,cursor_shape,skin.cursor_colors());
         let cursor_wanted = !pointer_modes.hidden();
         // Relative devices capture the host pointer on click in QEMU GTK/SDL,
         // hiding the host cursor without compositing cursorq onto the scanout.
@@ -1697,7 +1721,7 @@ fn run_desktop_session(
         } else {
             let back_slice = scanout.back_mut(&mut back);
             let comp = damage_cache.compose(damage_runtime::Context{
-                wins:&wins,z:&z,focused,workspace:current_ws,mouse:(mx,my),logical_mouse:(wx,wy),cursor_visible:sw_cursor,now:animation_now,
+                wins:&wins,z:&z,focused,workspace:current_ws,mouse:(mx,my),logical_mouse:(wx,wy),cursor_visible:sw_cursor,cursor:selected_cursor,cursor_shape,now:animation_now,
                 duration:damage_duration,epoch:scene_epoch,theme:&theme,layout:&ly,skin:&skin,effects:&fx,
                 shell:&shell,window_effects:&effects,blocked:damage_blocked,
                 trace: damage_trace,
@@ -1756,6 +1780,8 @@ fn run_desktop_session(
                     wx,
                     wy,
                     cursor_visible: sw_cursor,
+                    resize_cursors: &resize_cursors,
+                    cursor_shape,
                     menu_open,
                     menu_was_open: &mut menu_was_open,
                     menu_anim_tick: &mut menu_anim_tick,
@@ -1792,7 +1818,7 @@ fn run_desktop_session(
                     #[cfg(feature="private-g3-glass")]
                     libdunit::println("[G3-RECOVERY] compositor full legacy present; software cursor next frame");
                 } else {
-                    damage_cache.mark_cursor(mx, my, sw_cursor);
+                    damage_cache.mark_cursor(mx, my, sw_cursor,cursor_shape);
                 }
             }
             comp

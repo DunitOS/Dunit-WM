@@ -9,6 +9,18 @@ pub struct Edges {
     top: bool,
     bottom: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeDirection { Arrow, Horizontal, Vertical, DownRight, DownLeft }
+impl Edges {
+    pub fn cursor(self) -> ResizeDirection {
+        use ResizeDirection::*;
+        match (self.left||self.right,self.top||self.bottom) {
+            (true,true) if self.left==self.top => DownRight,
+            (true,true)=>DownLeft,(true,false)=>Horizontal, (false,true)=>Vertical,
+            _=>Arrow,
+        }
+    }
+}
 pub fn resize_edges(rect: Rect, point: Point, grip: i32) -> Option<Edges> {
     let (x, y, w, h) = rect;
     let (px, py) = point;
@@ -23,6 +35,28 @@ pub fn resize_edges(rect: Rect, point: Point, grip: i32) -> Option<Edges> {
         bottom: py >= y + h - grip,
     };
     (edges.left || edges.right || edges.top || edges.bottom).then_some(edges)
+}
+
+/// Latest policy geometry is coalesced behind one outstanding configure.
+/// A same-size commit or an ACK alone does not release its token.
+pub struct ConfigureQueue {
+    pending: Option<(u32,u32,u32)>,
+    flight: Option<(u64,u64,Option<u64>)>,
+}
+impl ConfigureQueue {
+    pub const fn new()->Self{Self{pending:None,flight:None}}
+    pub fn request(&mut self,geometry:(u32,u32,u32)){self.pending=Some(geometry);}
+    pub fn next(&mut self,presented:bool,surface:u64)->Option<(u32,u32,u32)>{
+        if presented && surface!=0 && self.flight.is_none(){self.pending.take()}else{None}
+    }
+    pub fn sent(&mut self,surface:u64,token:u64){self.flight=Some((surface,token,None));}
+    pub fn accepted(&mut self,surface:u64,token:u64,commit:u64){
+        if let Some((s,t,c))=self.flight.as_mut(){if *s==surface && *t==token{*c=Some(commit);}}
+    }
+    pub fn presented(&mut self,surface:u64,commit:u64){
+        if self.flight.is_some_and(|(s,_,c)|s==surface&&c==Some(commit)){self.flight=None;}
+    }
+    pub fn retire(&mut self){self.flight=None;}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -250,4 +284,50 @@ mod tests {
         Capture::remove_window(&mut capture, 2);
         assert!(capture.is_none());
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn resize_direction_matches_all_eight_grips() {
+    use ResizeDirection::*;
+    let r=(10,20,100,80);
+    for (p,d) in [((10,20),DownRight),((109,99),DownRight),((109,20),DownLeft),((10,99),DownLeft),
+        ((10,50),Horizontal),((109,50),Horizontal),((50,20),Vertical),((50,99),Vertical)] {
+        assert_eq!(resize_edges(r,p,6).unwrap().cursor(), d);
+    }
+    assert!(resize_edges(r,(50,50),6).is_none());
+}
+
+
+#[cfg(test)]
+#[test]
+fn configure_queue_coalesces_until_exact_presented_commit_and_retires_surfaces() {
+    let mut q=ConfigureQueue::new();
+    q.request((100,100,1));
+    assert_eq!(q.next(false,1),None);
+    assert_eq!(q.next(true,1),Some((100,100,1)));
+    q.sent(1,34);
+    q.request((130,110,1));
+    q.request((100,100,1)); // same dimensions as original flight, distinct desired event
+    q.request((180,115,1));
+    assert_eq!(q.next(true,1),None);
+    q.accepted(1,33,90);
+    q.presented(1,90);
+    assert_eq!(q.next(true,1),None);
+    q.accepted(1,34,91);
+    q.presented(1,90);
+    q.presented(2,91);
+    assert_eq!(q.next(true,1),None);
+    q.presented(1,91);
+    assert_eq!(q.next(true,1),Some((180,115,1)));
+    q.sent(1,35);
+    q.request((210,130,1));
+    q.retire();
+    assert_eq!(q.next(false,2),None);
+    assert_eq!(q.next(true,2),Some((210,130,1)));
+    q.sent(2,36);
+    q.accepted(1,35,92);
+    q.presented(1,92);
+    assert_eq!(q.next(true,2),None);
 }

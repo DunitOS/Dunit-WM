@@ -46,6 +46,8 @@ pub(super) struct Context<'a> {
     pub wx: i32,
     pub wy: i32,
     pub cursor_visible: bool,
+    pub resize_cursors: &'a crate::cursor::ResizeCursors,
+    pub cursor_shape: crate::cursor::Shape,
     pub menu_open: bool,
     pub menu_was_open: &'a mut bool,
     pub menu_anim_tick: &'a mut u64,
@@ -239,6 +241,8 @@ pub(super) fn paint(c: Context<'_>) -> bool {
         wx,
         wy,
         cursor_visible,
+        resize_cursors,
+        cursor_shape,
         menu_open,
         menu_was_open,
         menu_anim_tick,
@@ -1371,7 +1375,8 @@ pub(super) fn paint(c: Context<'_>) -> bool {
         }
     }
     if cursor_visible {
-        *cursor_rect = crate::cursor::bounds(mx, my, &shell.cursor, bw, bh);
+        let cursor = resize_cursors.get(cursor_shape,&shell.cursor);
+        *cursor_rect = crate::cursor::bounds(mx, my, cursor, bw, bh);
         if let Some(rect) = *cursor_rect {
             crate::cursor::save_under(&back, bw, rect, cursor_under);
         } else {
@@ -1383,7 +1388,7 @@ pub(super) fn paint(c: Context<'_>) -> bool {
             bh,
             mx,
             my,
-            &shell.cursor,
+            cursor,
             skin.cursor_colors(),
         );
     } else {

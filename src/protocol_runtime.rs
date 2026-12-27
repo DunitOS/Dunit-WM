@@ -491,7 +491,7 @@ pub(super) struct ClientState {
     pub(super) presented: bool,
     pub(super) reported_size:Option<(u32,u32)>,
     /// Policy resize waits until the first composed frame has been notified.
-    pub(super) pending_config: Option<(u32, u32, u32)>,
+    configure_queue: crate::window_gesture::ConfigureQueue,
     pending_inputs: Vec<gui_protocol_v1::control::Input>,
     /// Surface object id the client chose in CreateSurface (needed to push a
     /// server-initiated CONFIGURE via `Server::reconfigure` for resize/maximize).
@@ -537,7 +537,7 @@ impl ClientState {
             surf_h: 0,
             presented: false,
             reported_size:None,
-            pending_config: None,
+            configure_queue: crate::window_gesture::ConfigureQueue::new(),
             pending_inputs: Vec::new(),
             surface: 0,
             format: FORMAT_XRGB8888,
@@ -557,6 +557,7 @@ impl ClientState {
         self.presented = false;
         self.dirty.clear();
         self.pending_inputs.clear();
+        self.configure_queue.retire();
     }
 }
 
@@ -626,9 +627,12 @@ pub(super) fn handle_client_payload(
     if importing { c.buffers.import(header.object,accepted); }
     if accepted {
         match request {
-            Some(Request::CreateSurface{..})=>{c.surface=header.object;c.presented=false;},
+            Some(Request::CreateSurface{..})=>{c.surface=header.object;c.presented=false;c.configure_queue.retire();},
             Some(Request::DestroyBuffer)=>c.buffers.destroy(header.object),
-            Some(Request::DestroySurface) if header.object == c.surface => c.surface=0,
+            Some(Request::DestroySurface) if header.object == c.surface => {c.surface=0;c.configure_queue.retire();},
+            Some(Request::Commit{configure,..}) => {
+                c.configure_queue.accepted(header.object,configure,header.serial);
+            },
             _=>{}
         }
     }
@@ -638,6 +642,7 @@ pub(super) fn handle_client_payload(
         if c.buffers.frame.is_some() { c.lose_surface(); }
         c.buffers.clear();
         c.surface=0;
+        c.configure_queue.retire();
     }
     refresh_client(server,c);
     for reply in &replies { libdunit::ipc_send(c.pid,reply); }
@@ -885,14 +890,21 @@ pub(super) fn reconfigure_client(
     let Some(c) = clients.iter_mut().find(|c| c.pid == pid && c.surface != 0) else {
         return;
     };
-    if !c.presented {
-        c.pending_config = Some((w, h, state));
-        return;
-    }
-    let (conn, surface) = (c.conn, c.surface);
-    for (fc, fp) in &server.reconfigure(conn, surface, w, h, 1, state) {
-        if *fc == conn {
-            libdunit::ipc_send(pid, fp);
+    c.configure_queue.request((w,h,state));
+    send_pending_config(server,c);
+}
+
+/// Keep one server CONFIGURE outstanding until its exact commit is displayed.
+fn send_pending_config(server: &mut Server, c: &mut ClientState) {
+    let Some((w,h,state)) = c.configure_queue.next(c.presented,c.surface) else { return; };
+    for (conn, packet) in server.reconfigure(c.conn,c.surface,w,h,1,state) {
+        if conn == c.conn {
+            if let Ok(header) = gui_protocol_v1::Header::decode(&packet) {
+                if header.object == c.surface && gui_protocol_v1::Opcode::from_u16(header.opcode_raw) == Some(gui_protocol_v1::Opcode::Configure) {
+                    c.configure_queue.sent(c.surface,header.serial);
+                }
+            }
+            libdunit::ipc_send(c.pid,&packet);
         }
     }
 }
@@ -913,11 +925,10 @@ pub(super) fn complete_desktop_frames(server: &mut Server, clients: &mut [Client
         for input in c.pending_inputs.drain(..) {
             libdunit::ipc_send(c.pid, &input.encode());
         }
-        if let Some((w, h, state)) = c.pending_config.take() {
-            for (conn, packet) in server.reconfigure(c.conn, c.surface, w, h, 1, state) {
-                if conn == c.conn { libdunit::ipc_send(c.pid, &packet); }
-            }
+        if let Some(frame)=c.buffers.frame {
+            c.configure_queue.presented(c.surface,frame.commit);
         }
+        send_pending_config(server,c);
     }
 }
 

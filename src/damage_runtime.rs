@@ -55,6 +55,7 @@ pub struct Cache {
     pub(super) cursor_rect: Option<(i32, i32, usize, usize)>,
     pub(super) cursor_under: Vec<u32>,
     cursor_pos: (i32, i32),
+    cursor_shape: crate::cursor::Shape,
     cursor_visible: bool,
     cursor_ready: bool,
 }
@@ -72,6 +73,8 @@ pub struct Context<'a> {
     pub mouse: (i32, i32),
     pub logical_mouse: (i32, i32),
     pub cursor_visible: bool,
+    pub cursor: &'a crate::cursor::Cursor,
+    pub cursor_shape: crate::cursor::Shape,
     pub now: u64,
     pub duration: u32,
     pub epoch: u64,
@@ -171,13 +174,15 @@ impl Cache {
             cursor_rect: None,
             cursor_under: Vec::new(),
             cursor_pos: (0, 0),
+            cursor_shape: crate::cursor::Shape::Arrow,
             cursor_visible: false,
             cursor_ready: false,
         }
     }
-    pub fn mark_cursor(&mut self, mx: i32, my: i32, visible: bool) {
+    pub fn mark_cursor(&mut self, mx: i32, my: i32, visible: bool, shape: crate::cursor::Shape) {
         self.cursor_pos = (mx, my);
         self.cursor_visible = visible;
+        self.cursor_shape = shape;
         self.cursor_ready = true;
     }
     pub fn compose(
@@ -330,13 +335,13 @@ impl Cache {
         }
 
         let new_cursor = if c.cursor_visible {
-            crate::cursor::bounds(c.mouse.0, c.mouse.1, &c.shell.cursor, bw, bh)
+            crate::cursor::bounds(c.mouse.0, c.mouse.1, c.cursor, bw, bh)
         } else {
             None
         };
         let cursor_changed = new_cursor != self.cursor_rect
             || c.cursor_visible != self.cursor_visible
-            || (c.cursor_visible && c.mouse != self.cursor_pos);
+            || (c.cursor_visible && (c.mouse != self.cursor_pos || c.cursor_shape != self.cursor_shape));
 
         if planning.updates.is_empty() {
             if !cursor_changed {
@@ -354,7 +359,7 @@ impl Cache {
                     bh,
                     c.mouse.0,
                     c.mouse.1,
-                    &c.shell.cursor,
+                    c.cursor,
                     c.shell.visuals.cursor_colors(),
                 );
             } else {
@@ -385,6 +390,7 @@ impl Cache {
             self.cursor_rect = new_cursor;
             self.cursor_pos = c.mouse;
             self.cursor_visible = c.cursor_visible;
+        self.cursor_shape = c.cursor_shape;
             return Composition::Partial;
         }
 
@@ -466,7 +472,7 @@ impl Cache {
                 bh,
                 c.mouse.0,
                 c.mouse.1,
-                &c.shell.cursor,
+                c.cursor,
                 c.shell.visuals.cursor_colors(),
             );
         } else {
@@ -482,6 +488,7 @@ impl Cache {
         self.cursor_rect = new_cursor;
         self.cursor_pos = c.mouse;
         self.cursor_visible = c.cursor_visible;
+        self.cursor_shape = c.cursor_shape;
         if p.pixels > 0 && (c.trace || performance.collecting()) {
             let texture: u64 = clients.iter().map(|c| c.buffers.copied).sum();
             performance.partial_present(texture);

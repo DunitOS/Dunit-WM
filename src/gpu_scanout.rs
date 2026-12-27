@@ -24,6 +24,7 @@ pub(super) struct Scanout {
     hw_cursor_probed: bool,
     hw_cursor_active: bool,
     cursor_colors: [u32; 2],
+    cursor_shape: crate::cursor::Shape,
     last_cursor: Option<(i32, i32, bool)>,
     direct_active: bool,
     direct_logged: bool,
@@ -75,6 +76,7 @@ impl Scanout {
             hw_cursor_probed: software_only,
             hw_cursor_active: false,
             cursor_colors: [0, 0],
+            cursor_shape: crate::cursor::Shape::Arrow,
             last_cursor: None,
             direct_active: false,
             direct_logged: false,
@@ -118,8 +120,8 @@ impl Scanout {
         self.hw_cursor_active
     }
 
-    pub fn sync_cursor(&mut self, cursor: &crate::cursor::Cursor, colors: [u32; 2]) {
-        if self.hw_cursor_probed && (!self.hw_cursor_active || self.cursor_colors == colors) {
+    pub fn sync_cursor(&mut self, cursor: &crate::cursor::Cursor, shape:crate::cursor::Shape, colors: [u32; 2]) {
+        if self.hw_cursor_probed && (!self.hw_cursor_active || (self.cursor_colors == colors && self.cursor_shape == shape)) {
             return;
         }
         self.hw_cursor_probed = true;
@@ -127,12 +129,14 @@ impl Scanout {
         if cw == 0 || ch == 0 {
             return;
         }
-        if libdunit::display_set_cursor(&argb, cw, ch, 0, 0) == 0 {
+        if libdunit::display_set_cursor(&argb, cw, ch, cursor.hotspot().0, cursor.hotspot().1) == 0 {
             if !self.hw_cursor_active {
                 libdunit::println("[GUI] hw_cursor enabled (cursorq)");
             }
             self.hw_cursor_active = true;
             self.cursor_colors = colors;
+            self.cursor_shape = shape;
+            self.last_cursor = None;
         } else {
             self.hw_cursor_active = false;
         }

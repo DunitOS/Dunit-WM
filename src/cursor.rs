@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 pub struct Cursor {
     width: usize,
     pixels: Vec<u8>,
+    hotspot: (i32,i32),
 }
 impl Cursor {
     /// X = outline, . = fill, _ = transparent. The asset owns its dimensions;
@@ -36,10 +37,50 @@ impl Cursor {
         Ok(Self {
             width: width.ok_or("empty cursor")?,
             pixels,
+            hotspot: (0,0),
         })
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shape { #[default] Arrow, Horizontal, Vertical, DownRight, DownLeft }
+
+/// Four centered double-headed arrows with a contrasting one-pixel outline.
+pub struct ResizeCursors([Cursor;4]);
+impl ResizeCursors {
+    pub fn new() -> Self {
+        Self([Self::make(1,0),Self::make(0,1),Self::make(1,1),Self::make(1,-1)])
+    }
+    fn make(dx:i32,dy:i32) -> Cursor {
+        const SIDE: usize=21;
+        let mut pixels=alloc::vec![0; SIDE*SIDE];
+        for t in -8i32..=8 {
+            let x=10+t*dx;let y=10+t*dy;
+            pixels[y as usize*SIDE+x as usize]=2;
+            if t.abs()>=4 {
+                let k=8-t.abs();
+                for a in -k..=k {
+                    let x=x-a*dy;let y=y+a*dx;
+                    if (0..SIDE as i32).contains(&x)&&(0..SIDE as i32).contains(&y){
+                        pixels[y as usize*SIDE+x as usize]=2;
+                    }
+                }
+            }
+        }
+        let fill=pixels.clone();
+        for y in 1..SIDE-1 { for x in 1..SIDE-1 {
+            let i=y*SIDE+x;
+            if fill[i]==0 && [i-1,i+1,i-SIDE,i+SIDE,i-SIDE-1,i-SIDE+1,i+SIDE-1,i+SIDE+1].iter().any(|&j|fill[j]==2) {pixels[i]=1;}
+        }}
+        Cursor{width:SIDE,pixels,hotspot:(10,10)}
+    }
+    pub fn get<'a>(&'a self, shape:Shape, arrow:&'a Cursor)->&'a Cursor {
+        match shape {Shape::Arrow=>arrow,Shape::Horizontal=>&self.0[0],Shape::Vertical=>&self.0[1],Shape::DownRight=>&self.0[2],Shape::DownLeft=>&self.0[3]}
+    }
+}
+impl Cursor {
+    pub fn hotspot(&self)->(i32,i32){self.hotspot}
+}
 /// Bounding rectangle `(x, y, w, h)` in framebuffer pixels for the cursor at `(px, py)`.
 pub fn bounds(
     px: i32,
@@ -48,6 +89,7 @@ pub fn bounds(
     bw: usize,
     bh: usize,
 ) -> Option<(i32, i32, usize, usize)> {
+    let (px,py)=(px-cursor.hotspot.0,py-cursor.hotspot.1);
     let cw = cursor.width;
     let ch = if cw == 0 { 0 } else { cursor.pixels.len() / cw };
     if cw == 0 || ch == 0 {
@@ -104,6 +146,7 @@ pub fn draw_cursor(
     cursor: &Cursor,
     colors: [u32; 2],
 ) {
+    let (px,py)=(px-cursor.hotspot.0,py-cursor.hotspot.1);
     for (ry, row) in cursor.pixels.chunks(cursor.width).enumerate() {
         let dy = py + ry as i32;
         if dy < 0 || dy as usize >= bh {
@@ -268,4 +311,23 @@ mod tests {
             }
         }
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn centered_resize_shapes_and_clipped_cursor_bounds() {
+    let arrow=Cursor::parse("X").unwrap();
+    let cursors=ResizeCursors::new();
+    let horizontal=cursors.get(Shape::Horizontal,&arrow);
+    let vertical=cursors.get(Shape::Vertical,&arrow);
+    assert_eq!(horizontal.hotspot(),(10,10));
+    assert_ne!(horizontal.pixels,vertical.pixels);
+    assert_eq!(bounds(0,0,horizontal,30,30),Some((0,0,11,11)));
+    assert_eq!(bounds(15,15,vertical,30,30),Some((5,5,21,21)));
+    let mut buffer=alloc::vec![0;30*30];
+    draw_cursor(&mut buffer,30,30,0,0,horizontal,[1,2]);
+    assert_eq!(buffer[0],2);
+    assert_eq!(buffer[29],0);
+    assert_eq!(arrow.hotspot(),(0,0));
 }
