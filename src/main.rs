@@ -281,7 +281,7 @@ fn run_desktop_session(
     let mut ins = shell.insets;
 
     // Load only enabled widget files; resolve the set again on reload.
-    let mut desk_widgets = if compact { Vec::new() } else { resolve_desk_widgets(cfg.settings.widgets.corner) };
+    let mut desk_widgets = if compact { Vec::new() } else { resolve_desk_widgets(&cfg.settings.widgets) };
     {
         let has = |k: WidgetKind| desk_widgets.iter().any(|w| w.kind == k);
         libdunit::println(&alloc::format!(
@@ -681,7 +681,7 @@ fn run_desktop_session(
                 session.set_restore(ncfg.settings.session.restore);
                 // Re-resolve the config-driven widget set so a live edit that adds/
                 // removes a widgets/<name>.toml (or flips its `enabled`) takes effect.
-                desk_widgets = resolve_desk_widgets(ncfg.settings.widgets.corner);
+                desk_widgets = resolve_desk_widgets(&ncfg.settings.widgets);
                 shell = next_shell.unwrap();
                 skin=shell.visuals;
                 scene_epoch=scene_epoch.wrapping_add(1);

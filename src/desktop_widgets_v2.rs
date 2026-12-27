@@ -155,7 +155,8 @@ impl DesktopWidgets {
     /// Invalid individual files do not remove other widgets or the shell.
     pub fn load(cfg:&settings::Config)->Self {
         let mut out=Self::default();
-        let (system_count,system)=match catalog(settings::WIDGETS_DIR){
+        let directory = cfg.settings.widgets.directory.as_str();
+        let (system_count,system)=match catalog(directory){
             Ok(found)=>found,
             Err(reason)=>{libdunit::println(&format!("gui_server: system widget catalog rejected: {}",reason));(0,Vec::new())}
         };
@@ -178,7 +179,7 @@ impl DesktopWidgets {
         }
         let mut image_used=0usize;
         for (id,user) in names {
-            let dir=if user{USER_WIDGETS_DIR}else{settings::WIDGETS_DIR};
+            let dir=if user{USER_WIDGETS_DIR}else{directory};
             let path=format!("{}/{}.toml",dir,id);
             let bytes=match libdunit::read_binary_checked(&path,settings::widget_tree::MAX_DOCUMENT){
                 Ok(bytes)=>bytes,Err(code)=>{libdunit::println(&format!("gui_server: widget {} read rejected errno={}",path,code));continue;}

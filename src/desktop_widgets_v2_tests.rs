@@ -8,7 +8,9 @@ use raster::{rr_cov,RR_ALL};
 mod settings{
     pub use crate::widget_tree;
     pub const WIDGETS_DIR:&str="/system/share/dwm/widgets";
-    pub struct Config{pub shell:Shell,pub apps:super::Applications}
+    pub struct Config{pub shell:Shell,pub apps:super::Applications,pub settings:Settings}
+    pub struct Settings{pub widgets:Widgets}
+    pub struct Widgets{pub directory:String}
     pub struct Shell{pub stylesheet:String}
     pub mod policy{
         #[derive(Clone,Debug,PartialEq,Eq)] pub enum Action{Launch(String)}

@@ -300,7 +300,8 @@ pub(super) struct DeskWidget {
 /// `default_corner` (`[widgets] corner`); `accent == 0` inherits the theme accent
 /// at draw time. Called once at bring-up and again on each live config reload —
 /// never per frame, so the per-widget files are not re-read every tick.
-pub(super) fn resolve_desk_widgets(default_corner: i32) -> Vec<DeskWidget> {
+pub(super) fn resolve_desk_widgets(widgets: &settings::Widgets) -> Vec<DeskWidget> {
+    let default_corner = widgets.corner;
     // The compositor's registry of IMPLEMENTED widget kinds. This is renderer
     // implementation (each kind has bespoke draw code below), not desktop policy:
     // policy — which of these are actually shown — lives in the per-widget files.
@@ -310,7 +311,7 @@ pub(super) fn resolve_desk_widgets(default_corner: i32) -> Vec<DeskWidget> {
     ];
     let mut v: Vec<DeskWidget> = Vec::new();
     for (name, kind) in known {
-        let wc = settings::WidgetCfg::load(name);
+        let wc = settings::WidgetCfg::load_from(widgets.directory.as_str(), name);
         if wc.from_file && wc.enabled {
             let corner = if wc.corner >= 0 {
                 wc.corner.min(3)
