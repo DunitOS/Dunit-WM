@@ -10,8 +10,9 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["native-multi-surface"]
+default = ["native-multi-surface", "native-related-surface"]
 native-multi-surface = []
+native-related-surface = ["native-multi-surface"]
 private-g3-probe = []
 private-g3-glass = ["private-g3-probe"]
 private-viewer-fixture = ["libdunit/private-viewer-fixture"]

@@ -567,7 +567,7 @@ pub(super) fn window_is_multi(clients:&[ClientState],win:&Win)->bool {
 pub(super) fn multi_grab_window(server:&Server,clients:&[ClientState],wins:&[Win])->Option<usize> {
     let (conn,surface)=server.pointer_grab()?;
     let c=clients.iter().find(|c|c.multi() && c.conn==conn && c.surface==surface && c.presented)?;
-    wins.iter().position(|w|w.alive && !w.minimized && c.owns_window(w))
+    wins.iter().enumerate().position(|(i,w)|c.owns_window(w)&&crate::related_surface::visible(wins,i,w.ws))
 }
 pub(super) fn cancel_multi_grab(server:&mut Server,clients:&[ClientState]) {
     emit_events(server,clients,|s|s.cancel_pointer_focus());
@@ -627,6 +627,7 @@ pub(super) fn is_modifier_scancode(sc: u8) -> bool {
 pub(super) struct ClientState {
     pub(super) primary: bool,
     pub(super) destroyed: bool,
+    pub(super) relation: Option<gui_protocol_v1::server::SurfaceRelation>,
     geometry_seen: Option<gui_protocol_v1::wire::SurfaceGeometry>,
     pub(super) window_id: Option<crate::window_identity::WindowId>,
     pub(super) pid: u32,
@@ -679,6 +680,7 @@ impl ClientState {
         ClientState {
             primary: true,
             destroyed: false,
+            relation: None,
             geometry_seen: None,
             window_id: None,
             pid: 0,
@@ -840,9 +842,18 @@ pub(super) fn handle_client_payload(
                 } else {
                     let c=&mut clients[primary];
                     c.surface=header.object;
+                    c.relation=None;
                     c.geometry_seen=None;
                     c.presented=false;
                     c.configure_queue.retire();
+                }
+            },
+            Some(Request::CreateRelatedSurface{..})=>{
+                // Only the accepted model relation can create a related row.
+                if let Some(relation)=server.surface_relation(conn,header.object) {
+                    let mut sibling=clients[primary].sibling(header.object);
+                    sibling.relation=Some(relation);
+                    clients.push(sibling);
                 }
             },
             Some(Request::DestroyBuffer)=>clients[primary].buffers.destroy(header.object),
@@ -1100,7 +1111,7 @@ pub(super) fn serve_two_clients(
     #[cfg(feature="native-multi-surface")]
     {
         assert!(server.configure_surface_admission(1,4,32));
-        server.enable_surface_extensions(true,false);
+        server.enable_surface_extensions(true,cfg!(feature="native-related-surface"));
         server.tick(frame_runtime::monotonic_ns().unwrap_or(0));
     }
     let mut transfers=transfer_runtime::Runtime::new(cfg.settings.transfers.timeout_ms as u64);
@@ -1241,7 +1252,7 @@ pub(super) fn complete_desktop_frames(server: &mut Server, clients: &mut [Client
 /// Current topmost keyboard window, independent of pointer hover.
 pub(super) fn keyboard_window(wins: &[Win], z: &[usize], workspace: usize) -> Option<usize> {
     z.iter().rev().copied().find(|&i| {
-        wins[i].alive && wins[i].ws == workspace && !wins[i].minimized
+        crate::related_surface::visible(wins,i,workspace)
     })
 }
 /// Keep OUT before IN and both before the next input to a newly focused client.

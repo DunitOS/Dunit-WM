@@ -32,11 +32,13 @@ pub struct Context<'a> {
 }
 pub fn run(action: settings::policy::Action, c: &mut Context) {
     use settings::policy::Action;
+    let allow_related=matches!(&action,Action::Close);
     let focus =
         c.z.iter()
             .rev()
             .copied()
-            .find(|&i| c.wins[i].alive && !c.wins[i].minimized && c.wins[i].ws == *c.ws);
+            .find(|&i| c.wins[i].alive && !c.wins[i].minimized && c.wins[i].ws == *c.ws
+                && (allow_related||!c.wins[i].is_related()));
     let save = matches!(&action, Action::Close | Action::Maximize);
     match action {
         Action::LuaKey => return, // only the physical keyboard path can dispatch callbacks
@@ -63,8 +65,9 @@ pub fn run(action: settings::policy::Action, c: &mut Context) {
             move_workspace(c,focus,ws);
         }
         Action::FocusCycle(direction)=>{
-            let visible:Vec<bool>=c.wins.iter().map(|w|w.alive&&!w.minimized&&w.ws==*c.ws).collect();
+            let visible:Vec<bool>=c.wins.iter().map(|w|w.alive&&!w.is_related()&&!w.minimized&&w.ws==*c.ws).collect();
             if let Some(i)=settings::window_navigation::cycle_focus(c.z,&visible,direction){
+                crate::related_surface::reorder_after_root_cycle(c.wins,c.z);
                 libdunit::println(&alloc::format!("gui_server: focus cycle pid={} workspace={}",c.wins[i].pid,*c.ws+1));
             }
         }
@@ -116,7 +119,8 @@ pub fn run(action: settings::policy::Action, c: &mut Context) {
             }
         }
         Action::Close | Action::Minimize => {
-            if let Some(i) = focus {
+            if let Some(mut i) = focus {
+                if action==Action::Close {i=crate::related_surface::close_target(c.wins,c.z,i);}
                 let w = &mut c.wins[i];
                 let target = c.shell.app_target(w.app as usize, c.apps).unwrap_or((
                     c.bw as i32 / 2,
@@ -187,6 +191,7 @@ fn move_workspace(c:&mut Context,focus:Option<usize>,ws:usize){
     if ws>=c.apps.workspaces{return;}
     let Some(i)=focus else{return;};
     let w=&mut c.wins[i];
+    if w.is_related(){return;}
     if w.ws==ws{return;}
     w.ws=ws;
     w.motion=None;
@@ -217,7 +222,7 @@ pub fn lua_snapshot(next:&mut u32,event:lua_policy::Event,wins:&[Win],z:&[usize]
     let mut view=Snapshot::default();let(bx,by,bw,bh)=geometry.bounds;
     writeln!(&mut view.input,"SNAP {} {bx} {by} {bw} {bh}",ws+1).map_err(|_|"snapshot encode")?;
     for &i in z.iter().rev(){
-        let Some(w)=wins.get(i).filter(|w|w.alive&&!w.minimized&&w.ws==ws) else{continue};
+        let Some(w)=wins.get(i).filter(|w|w.alive&&!w.is_related()&&!w.minimized&&w.ws==ws) else{continue};
         if view.grants.len()==32{return Err("too many windows in snapshot");}
         let token=(*next).checked_add(1).filter(|v|*v<=i32::MAX as u32).ok_or("window token limit")?;*next=token;
         let id=apps.apps.get(w.app as usize).map(|a|a.id.as_str()).filter(|id|id.len()<=64).unwrap_or("@");
@@ -288,7 +293,7 @@ impl Minima{
 impl LayoutInputs{
     pub fn read(&mut self,wins:&[Win],ws:usize,bw:usize,bh:usize,ins:&Insets,cache:&Minima,ly:&Layout){
         self.ids.clear();self.minima.clear();
-        for w in wins.iter().filter(|w|w.alive&&!w.minimized&&w.ws==ws&&!w.lua_floating&&w.state!=WinState::Maximized){
+        for w in wins.iter().filter(|w|w.alive&&!w.is_related()&&!w.minimized&&w.ws==ws&&!w.lua_floating&&w.state!=WinState::Maximized){
             self.ids.push(w.shell_id());let(mw,mh)=cache.known.get(w.app as usize).copied().unwrap_or(cache.other);
             self.minima.push(((mw+ly.border*2) as u32,(mh+ly.title_h+ly.border*2) as u32));
         }

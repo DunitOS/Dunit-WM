@@ -119,6 +119,7 @@ mod desktop_probes;
 mod window_session;
 use window_session::Session;
 mod window_lifecycle;
+mod related_surface;
 mod window_model;
 use window_model::*;
 mod window_gesture;
@@ -735,9 +736,11 @@ fn run_desktop_session(
                 // Every Win caches its own title_h/border (used by outer/contains):
                 // re-seed them so existing windows adopt the new geometry.
                 for w in wins.iter_mut() {
-                    w.traffic_lights = ly.traffic_lights;
-                    w.title_h = ly.title_h;
-                    w.border = ly.border;
+                    if !w.is_popup() {
+                        w.traffic_lights = ly.traffic_lights;
+                        w.title_h = ly.title_h;
+                        w.border = ly.border;
+                    }
                 }
                 // Grow scratch space when the new layout needs it.
                 let panel_area = bw * ly.panel_h.max(0) as usize;
@@ -789,6 +792,7 @@ fn run_desktop_session(
             apps: &apps, policy: &policy, layout: &ly, skin: &skin, insets: &ins,
             screen: (bw, bh), now: animation_now,
         }.update(server, clients, &mut wins, &mut z, &mut session, scripts.enabled);
+        related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
 
         if apps.self_test {
             desktop_probes::resize(server, clients, &mut wins, bw, bh, &ly, &ins, frame_start);
@@ -974,6 +978,9 @@ fn run_desktop_session(
                 if rpress {send_window_pointer(server,clients,&wins[wi],IN_DOWN,x,y,1,pointer.modifiers);rpress=false;}
             }
         } else if server.pointer_grab().is_some() {cancel_multi_grab(server,clients);}
+        if (press||rpress) && related_surface::dismiss_outside(server,clients,&wins,&z,&effects,animation_now,current_ws,wx,wy,press,&skin,&theme,&fx) {
+            press=false;rpress=false;
+        }
         if press {if let Some(target)=shell.event_target(mx,my){shell_clicks.push(target);}}
         desktop_widgets.reflow(bw,bh,&ins);
         if wg.enabled && !desktop_widgets.empty() {desktop_widgets.refresh(animation_now,animation_clock.is_some());}
@@ -1091,7 +1098,7 @@ fn run_desktop_session(
                         if let Ok(action)=settings::policy::action(&command,&apps){desktop_actions::run(action,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});}
                     }
                     shell_runtime::Action::App(ri) => {
-                        let running=(0..wins.len()).rev().find(|&wi|wins[wi].alive&&wins[wi].app as usize==ri);
+                        let running=(0..wins.len()).rev().find(|&wi|wins[wi].alive&&!wins[wi].is_related()&&wins[wi].app as usize==ri);
                         if let Some(wi)=running {
                             if current_ws!=wins[wi].ws {ws_switch_tick=animation_now;current_ws=wins[wi].ws;}
                             if wins[wi].minimized {
@@ -1135,11 +1142,12 @@ fn run_desktop_session(
             if let Some(wi)=hit {
                 let visual=effects.input_geometry(&wins[wi],animation_now);
                 effects.cancel_geometry(wins[wi].shell_id());
-                if (visual.sw,visual.sh)!=(wins[wi].sw,wins[wi].sh){wins[wi].desired_size=Some((visual.sw,visual.sh));reconfigure_client(server,clients,&wins[wi],visual.sw as u32,visual.sh as u32,1);}
+                if !wins[wi].is_related()&&(visual.sw,visual.sh)!=(wins[wi].sw,wins[wi].sh){wins[wi].desired_size=Some((visual.sw,visual.sh));reconfigure_client(server,clients,&wins[wi],visual.sw as u32,visual.sh as u32,1);}
                 wins[wi].cx=visual.cx;wins[wi].cy=visual.cy;wins[wi].sw=visual.sw;wins[wi].sh=visual.sh;
                 // Raise: move wi to the top of the z-order.
                 z.retain(|&i| i != wi);
                 z.push(wi);
+                related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
                 if wins[wi].in_close(wx, wy, &skin) {
                     if !window_is_multi(clients,&wins[wi]) {
                         effects.start(&wins[wi],&back,bw,bh,wins[wi].outer(),animation_now,anim_duration_ms,
@@ -1147,7 +1155,8 @@ fn run_desktop_session(
                             &window_effects::PaintStyle{visuals:&skin,theme:&theme,layout:&ly,effects:&fx,font:font.as_ref(),apps:&apps});
                         wins[wi].alive = false;
                     }
-                    request_window_close(server, clients, &wins[wi]);
+                    let target=related_surface::close_target(&wins,&z,wi);
+                    request_window_close(server, clients, &wins[target]);
                     drag = None;
                     // Remember where it was before it goes away, so reopening the
                     // app restores its last geometry.
@@ -1178,7 +1187,7 @@ fn run_desktop_session(
                     drag = Some(Capture::Resize {
                         window: wi, origin: wins[wi].outer(), pointer: (wx, wy), edges,
                     });
-                } else if wins[wi].in_title(wx, wy) {
+                } else if !wins[wi].is_related() && wins[wi].in_title(wx, wy) {
                     if scripts.enabled { wins[wi].lua_floating = true; }
                     drag = Some(begin_window_move(server, clients, &mut wins[wi], wi,
                                                   (wx, wy), (bw, bh), &ly, &ins));
@@ -1220,6 +1229,9 @@ fn run_desktop_session(
         sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),pointer.modifiers);
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
+        // A parent moved or hidden by a shell action is reflected before the
+        // next hit-test, not merely when painting the eventual frame.
+        related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
         // --- Pointer focus + motion routed to the topmost content window ---
         let cur = if drag.is_some() || shell.contains(mx,my) || menu_open || qs_open {
             None
@@ -1299,6 +1311,7 @@ fn run_desktop_session(
         prev_right = right;
 
 
+        related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
         let focused = keyboard_window(&wins,&z,current_ws);
 
         // --- Mouse wheel: forward the tick's scroll delta to the focused window
@@ -1330,6 +1343,7 @@ fn run_desktop_session(
             if ev.pressed&&ev.scancode==SC_ESC&&transfers.active().is_some(){transfers.cancel();continue;}
             // Synchronize before every key, not once per frame: a preceding
             // shortcut or switcher commit may already have raised another window.
+            related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
             sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),ev.mods);
             if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
             let key_observation=keyboard_lifecycle.observe(ev.scancode,ev.pressed);
@@ -1434,6 +1448,7 @@ fn run_desktop_session(
                 ShortcutAction::CloseWindow=>Some(settings::policy::Action::Close),ShortcutAction::MaximizeWindow=>Some(settings::policy::Action::Maximize),ShortcutAction::None=>None};
             if let Some(action)=action {desktop_actions::run(action,&mut desktop_actions::Context{session:&mut session,policy:&policy,server,clients,wins:&mut wins,z:&mut z,apps:&apps,shell:&shell,effects:&mut effects,back:&back,bw,bh,now:animation_now,duration:if animation_clock.is_some(){anim_duration_ms}else{0},theme:&theme,ly:&ly,fx:&fx,font:font.as_ref(),ws:&mut current_ws,ws_tick:&mut ws_switch_tick,menu:&mut menu_open,menu_sel:&mut menu_sel,entries:&mut menu_entries,next_id:&mut next_id,notifs:&mut notifs,notifications:&notifications,lua_requests:&mut lua_requests});continue;}
 
+            related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
             let modifier_target_is_multi=keyboard_window(&wins,&z,current_ws)
                 .is_some_and(|wi|clients.iter().any(|c|c.owns_window(&wins[wi])
                     && c.features&gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1!=0));
@@ -1443,6 +1458,7 @@ fn run_desktop_session(
             // Re-resolve after shortcuts have changed z/workspace. Negotiated
             // clients suppress held repeats that began in an earlier focus
             // scope; the legacy make-only stream remains unchanged.
+            related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
             sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),ev.mods);
             if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
             if let Some(wi) = keyboard_window(&wins,&z,current_ws) {
@@ -1454,11 +1470,12 @@ fn run_desktop_session(
                 }
             }
         }
+        related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
         sync_keyboard_focus(server,&mut pointer_modes,&mut keyboard_lifecycle,clients,&wins,&z,current_ws,menu_open||qs_open||switcher.active||shell.commands_open(),pointer.modifiers);
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
 
         performance.finish(performance::Stage::Input, perf_input);
-        for win in wins.iter_mut().filter(|w|w.alive&&!w.rule_applied) {
+        for win in wins.iter_mut().filter(|w|w.alive&&!w.rule_applied&&!w.is_related()) {
             let app=apps.apps.get(win.app as usize).map(|a|a.id.as_str()).unwrap_or("");
             let rule=policy.for_app(app);
             if let Some(ws)=rule.workspace {win.ws=ws;}
@@ -1475,7 +1492,7 @@ fn run_desktop_session(
             win.rule_applied=true;
         }
         if scripts.enabled && !scripts.events.as_str().is_empty() {
-            for win in &wins {
+            for win in wins.iter().filter(|w|!w.is_related()) {
                 let old=observed.iter().find(|old|old.0==win.shell_id());
                 let name=match old {
                     None if win.alive=>Some("window_open"),
@@ -1488,7 +1505,7 @@ fn run_desktop_session(
                 if let Some(name)=name {let _=event_engine.submit(lua_policy::Event{name,window_id:win.shell_id(),target:win.app as u32+1});}
             }
             for old in &observed {if old.1&&!wins.iter().any(|w|w.shell_id()==old.0){let _=event_engine.submit(lua_policy::Event{name:"window_close",window_id:old.0,target:0});}}
-            let focus=focused.map(|i|wins[i].shell_id());
+            let focus=focused.filter(|&i|!wins[i].is_related()).map(|i|wins[i].shell_id());
             if focus!=observed_focus {if let Some(window_id)=focus {let _=event_engine.submit(lua_policy::Event{name:"window_focus",window_id,target:wins.iter().find(|w|w.shell_id()==window_id).map_or(0,|w|w.app as u32+1)});}}
             if current_ws!=observed_ws {let _=event_engine.submit(lua_policy::Event{name:"workspace_change",window_id:0,target:current_ws as u32});}
             if menu_open!=observed_menu {let _=event_engine.submit(lua_policy::Event{name:if menu_open{"launcher_open"}else{"launcher_close"},window_id:0,target:0});}
@@ -1501,7 +1518,7 @@ fn run_desktop_session(
                     let _=event_engine.submit(lua_policy::Event{name:"widget_update",window_id:0,target});
                 }
             }
-            observed.clear();observed.extend(wins.iter().map(|w|(w.shell_id(),w.alive,w.minimized,w.state)));
+            observed.clear();observed.extend(wins.iter().filter(|w|!w.is_related()).map(|w|(w.shell_id(),w.alive,w.minimized,w.state)));
             observed_ws=current_ws;observed_focus=focus;observed_menu=menu_open;
         }
         match event_engine.poll(&scripts,scripts.events.as_str(),|next,event|desktop_actions::lua_snapshot(next,event,&wins,&z,current_ws,&apps,&desktop_actions::GeometryContext{bounds:desktop_actions::geometry_bounds(bw,bh,&ins),minimum:&min_cache,captured:drag.map(Capture::window)})) {
@@ -1540,7 +1557,7 @@ fn run_desktop_session(
                         lua_policy::Effect::Genie=>animation::Effect::Genie(window_effects::target_edge(source,target))};
                     effects.configure(action.window_id,effect,action.duration_ms,easing,animation_now);
                 }}
-                if let Some(win)=wins.iter_mut().find(|w|w.shell_id()==action.window_id) {
+                if let Some(win)=wins.iter_mut().find(|w|w.shell_id()==action.window_id&&!w.is_related()) {
                     if let Some(property)=action.property{if property==lua_policy::Property::Opacity{win.born=animation_now.saturating_sub(anim_duration_ms as u64);}effects.scalar(win.shell_id(),property,animation_now,action.duration_ms,action.from,action.to,easing);}
                     else {
                         let target=shell.app_target(win.app as usize,&apps).unwrap_or((bw as i32/2,bh as i32-1,1,1));
@@ -1725,6 +1742,7 @@ fn run_desktop_session(
             desktop_widget_stats.uptime_ticks/desktop_widget_stats.uptime_hz
         }else{0};
         let workspace_damage_view=desktop_tracks.sample(desktop_motion::WORKSPACE,(0,0,bw as i32,bh as i32),animation_now);
+        related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
         let damage_blocked=transfers.active().is_some()||shell.commands_open()||menu_open||menu_was_open||qs_open||switcher.active||notifs_animating
             ||(menu_closed_at!=0&&animation_now.saturating_sub(menu_closed_at)<damage_duration as u64)
             ||animation::progress(animation_now,ws_switch_tick,damage_duration,lua_ease_out)<255

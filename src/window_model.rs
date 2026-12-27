@@ -283,6 +283,7 @@ pub(super) struct Motion {
 pub(super) struct Win {
     pub(super) id: crate::window_identity::WindowId,
     pub(super) surface: Option<crate::surface_image::SurfaceKey>,
+    pub(super) related: Option<crate::related_surface::Relation>,
     pub(super) motion: Option<Motion>,
     pub(super) pid: u32,
     pub(super) persist_geometry: bool,
@@ -339,6 +340,8 @@ pub(super) struct Win {
 }
 
 impl Win {
+    pub(super) fn is_popup(&self)->bool { self.related.is_some_and(|r|r.popup) }
+    pub(super) fn is_related(&self)->bool { self.related.is_some() }
     pub(super) fn shell_id(&self) -> u32 { self.id.get() }
     pub(super) fn target(&self) -> Option<WindowTarget> {
         self.alive.then_some(WindowTarget { id: self.id, surface: self.surface? })
@@ -346,21 +349,23 @@ impl Win {
 
     pub(super) fn from_client(client: &ClientState, id: crate::window_identity::WindowId, origin: (i32, i32), ly: &Layout, now: u64, ws: usize) -> Self {
         let (sw, sh) = (client.surf_w as i32, client.surf_h as i32);
+        let related=client.relation.and_then(|r|crate::related_surface::Relation::new(client.conn,r));
+        let popup=related.is_some_and(|r|r.popup);
         Self {
-            id, surface: client.surface_key(),
+            id, surface: client.surface_key(), related,
             pid: client.pid, persist_geometry:client.features&gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1==0,
             cx: origin.0, cy: origin.1, sw, sh,
             surface_w: sw, surface_h: sh, desired_size: None,
             buf_ptr: client.buf_ptr, buf_size: client.buf_size, alive: true,
-            traffic_lights: ly.traffic_lights, title_h: ly.title_h, border: ly.border,
-            app: client.app, opacity: 255, rule_applied: false, ws, born: now,
+            traffic_lights: !popup && ly.traffic_lights, title_h: if popup {0} else {ly.title_h}, border: if popup {0} else {ly.border},
+            app: if related.is_some(){u8::MAX}else{client.app}, opacity: 255, rule_applied: related.is_some(), ws, born: now,
             minimized: false, motion: None, state: WinState::Floating,
-            lua_floating: false, restore: None, st_step: 0, st_deadline: None,
+            lua_floating: related.is_some(), restore: None, st_step: 0, st_deadline: None,
             format: client.format, buf_seq: client.buf_seq,
         }
     }
     pub(super) fn resize_edges(&self, x: i32, y: i32, skin: &dunit_style::shell::Visuals) -> Option<window_gesture::Edges> {
-        if self.state != WinState::Floating { return None; }
+        if self.is_related() || self.state != WinState::Floating { return None; }
         window_gesture::resize_edges(self.outer(), (x, y), skin.window_resize_grip)
     }
     /// Full outer rect (border + title bar + content) in screen space.
@@ -402,13 +407,13 @@ impl Win {
         )
     }
     pub(super) fn in_close(&self, mx: i32, my: i32, skin: &dunit_style::shell::Visuals) -> bool {
-        in_rect(self.control_rect(0, skin), mx, my)
+        !self.is_popup() && in_rect(self.control_rect(0, skin), mx, my)
     }
     pub(super) fn in_min(&self, mx: i32, my: i32, skin: &dunit_style::shell::Visuals) -> bool {
-        in_rect(self.control_rect(1, skin), mx, my)
+        !self.is_related() && in_rect(self.control_rect(1, skin), mx, my)
     }
     pub(super) fn in_max(&self, mx: i32, my: i32, skin: &dunit_style::shell::Visuals) -> bool {
-        in_rect(self.control_rect(2, skin), mx, my)
+        !self.is_related() && in_rect(self.control_rect(2, skin), mx, my)
     }
     /// True when the window is not in its free-form floating state (currently only
     /// `Maximized`): it occupies a compositor-computed region, so a title-bar drag

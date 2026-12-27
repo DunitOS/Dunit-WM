@@ -212,6 +212,21 @@ impl Environment<'_> {
                 clients[i].presented = false;
                 continue;
             }
+            if let Some(rel)=clients[i].relation.and_then(|r|crate::related_surface::Relation::new(clients[i].conn,r)) {
+                if let Some(parent)=wins.iter().find(|w|w.alive && w.surface==Some(rel.parent)) {
+                    let origin=(parent.cx.saturating_add(rel.x),parent.cy.saturating_add(rel.y));
+                    let ws=parent.ws;
+                    let Some(id)=clients[i].window_identity() else {continue;};
+                    let wi=wins.len();
+                    wins.push(Win::from_client(&clients[i],id,origin,ly,now,ws));
+                    clients[i].win_created=true;
+                    clients[i].placement=None;
+                    // During session recreation it was already presented;
+                    // otherwise complete_desktop_frames supplies acknowledgment.
+                    z.push(wi);
+                }
+                continue;
+            }
             let sw = clients[i].surf_w as i32;
             let sh = clients[i].surf_h as i32;
             let mut cx = clients[i].slot_x as i32 + offset;
@@ -372,6 +387,21 @@ impl Environment<'_> {
 
         for i in 0..clients.len() {
             if !clients[i].ready || clients[i].win_created || clients[i].buf_ptr.is_null() {
+                continue;
+            }
+            if let Some(rel)=clients[i].relation.and_then(|r|crate::related_surface::Relation::new(clients[i].conn,r)) {
+                if let Some(parent)=wins.iter().find(|w|w.alive && w.surface==Some(rel.parent)) {
+                    let origin=(parent.cx.saturating_add(rel.x),parent.cy.saturating_add(rel.y));
+                    let ws=parent.ws;
+                    let Some(id)=clients[i].window_identity() else {continue;};
+                    let wi=wins.len();
+                    wins.push(Win::from_client(&clients[i],id,origin,ly,now,ws));
+                    clients[i].win_created=true;
+                    clients[i].placement=None;
+                    // During session recreation it was already presented;
+                    // otherwise complete_desktop_frames supplies acknowledgment.
+                    z.push(wi);
+                }
                 continue;
             }
             let sw = clients[i].surf_w as i32;

@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) fn accepts_point(effects: &window_effects::Effects, win: &Win, now: u64,
     theme: &Theme, fx: &Effects, x: i32, y: i32, content: bool) -> bool {
-    if !fx.round_window_content {
+    if win.is_popup() || !fx.round_window_content {
         let w = effects.input_geometry(win, now);
         return if content { w.in_content(x,y) } else { w.contains(x,y) };
     }
@@ -95,6 +95,25 @@ pub fn paint_with_blur_cache(
     blur_b: &mut Vec<u32>,
     blur_cache: Option<(&mut BlurCache, u64)>,
 ) {
+    if w.is_popup() {
+        let want=(w.surface_w.max(0) as usize).saturating_mul(w.surface_h.max(0) as usize);
+        if a>0 && !w.buf_ptr.is_null() && want>0 && want.saturating_mul(4)<=w.buf_size && w.sw>0 && w.sh>0 {
+            let src=unsafe{core::slice::from_raw_parts(w.buf_ptr as *const u32,want)};
+            let argb=w.format==FORMAT_ARGB8888;
+            if w.sw==w.surface_w && w.sh==w.surface_h {
+                blit_surface(back,bw,bh,w.cx,w.cy,src,w.sw as usize,w.sh as usize,argb,a as u8);
+            } else {
+                for y in (-w.cy).max(0)..w.sh.min(bh as i32-w.cy) {
+                    for x in (-w.cx).max(0)..w.sw.min(bw as i32-w.cx) {
+                        let pixel=src[(y as i64*w.surface_h as i64/w.sh as i64) as usize*w.surface_w as usize+(x as i64*w.surface_w as i64/w.sw as i64) as usize];
+                        let alpha=if argb {pixel>>24}else{255};
+                        blend_pixel(back,bw,bh,w.cx+x,w.cy+y,((alpha*a as u32/255)<<24)|(pixel&0x00ff_ffff));
+                    }
+                }
+            }
+        }
+        return;
+    }
     let (ox, oy, ow, oh) = w.outer();
     let bcol = if is_focused {
         theme.border_focused
@@ -186,6 +205,7 @@ pub fn paint_with_blur_cache(
             crate::liquid_glass::Material::from_style(glass));
     }
     for (role, color) in [(0, theme.close), (1, theme.minimize), (2, theme.maximize)] {
+        if w.is_related() && role!=0 {continue;}
         let (x, y, size, _) = w.control_rect(role, skin);
         let radius = if w.traffic_lights {
             size / 2

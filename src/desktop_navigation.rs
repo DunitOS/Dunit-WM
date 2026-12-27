@@ -141,7 +141,7 @@ impl Switcher {
 pub(super) fn switcher_mru(z: &[usize], wins: &[Win], ws: usize) -> Vec<usize> {
     let mut out = Vec::new();
     for &i in z.iter().rev() {
-        if wins.get(i).map_or(false, |w| w.alive && w.ws == ws) {
+        if wins.get(i).map_or(false, |w| w.alive && !w.is_related() && w.ws == ws) {
             out.push(i);
         }
     }
