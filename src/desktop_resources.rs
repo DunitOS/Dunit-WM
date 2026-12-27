@@ -27,7 +27,7 @@ pub(super) fn validate_wallpaper_bmp(data: &[u8]) -> bool {
         && data.get(28).copied() == Some(24)
 }
 
-/// Rasterize SVG at the framebuffer size, or scale the legacy wallpaper BMP.
+/// Rasterize SVG, or decode a bounded PNG/JPEG or legacy BMP and scale once.
 /// Invalid/missing assets leave the configured fallback backdrop in place.
 pub(super) fn load_wallpaper(
     path: &str,
@@ -46,6 +46,21 @@ pub(super) fn load_wallpaper(
             bh
         ));
         return Some(image.pixels);
+    }
+    if path.ends_with(".jpg") || path.ends_with(".jpeg") || path.ends_with(".png") {
+        let image = image_result(path, dunit_image::load_auto(path))?;
+        let count = bw.checked_mul(bh)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(count).ok()?;
+        for y in 0..bh {
+            let sy = y.saturating_mul(image.height) / bh.max(1);
+            for x in 0..bw {
+                let sx = x.saturating_mul(image.width) / bw.max(1);
+                out.push(blend(background, image.pixels[sy * image.width + sx]));
+            }
+        }
+        libdunit::println(&alloc::format!("gui_server: raster wallpaper decoded {}x{}", image.width, image.height));
+        return Some(out);
     }
     let data = libdunit::read_binary(path, 8 * 1024 * 1024)?;
     if !validate_wallpaper_bmp(&data) {
