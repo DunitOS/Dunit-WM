@@ -1125,6 +1125,7 @@ pub(super) fn serve_two_clients(
         assert!(server.configure_surface_admission(1,4,32));
         server.enable_surface_extensions(true,cfg!(feature="native-related-surface"));
         let _=server.enable_modal_surface(cfg!(feature="native-modal-surface"));
+        let _=server.enable_scoped_text_clipboard(cfg!(feature="native-scoped-text-clipboard"));
         server.tick(frame_runtime::monotonic_ns().unwrap_or(0));
     }
     let mut transfers=transfer_runtime::Runtime::new(cfg.settings.transfers.timeout_ms as u64);
