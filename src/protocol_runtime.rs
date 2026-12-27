@@ -628,6 +628,7 @@ pub(super) struct ClientState {
     pub(super) primary: bool,
     pub(super) destroyed: bool,
     pub(super) relation: Option<gui_protocol_v1::server::SurfaceRelation>,
+    pub(super) title: crate::window_title::Title,
     geometry_seen: Option<gui_protocol_v1::wire::SurfaceGeometry>,
     pub(super) window_id: Option<crate::window_identity::WindowId>,
     pub(super) pid: u32,
@@ -681,6 +682,7 @@ impl ClientState {
             primary: true,
             destroyed: false,
             relation: None,
+            title: crate::window_title::Title::default(),
             geometry_seen: None,
             window_id: None,
             pid: 0,
@@ -843,6 +845,7 @@ pub(super) fn handle_client_payload(
                     let c=&mut clients[primary];
                     c.surface=header.object;
                     c.relation=None;
+                    c.title=crate::window_title::Title::default();
                     c.geometry_seen=None;
                     c.presented=false;
                     c.configure_queue.retire();
@@ -856,11 +859,19 @@ pub(super) fn handle_client_payload(
                     clients.push(sibling);
                 }
             },
+            Some(Request::SetTitle(text))=>{
+                // Only an accepted result for this authenticated connection
+                // and exact live surface changes its own visual metadata.
+                if let Some(c)=clients.iter_mut().find(|c| c.conn==conn&&c.surface==header.object&&!c.destroyed){
+                    c.title=crate::window_title::Title::from_accepted(&text);
+                }
+            },
             Some(Request::DestroyBuffer)=>clients[primary].buffers.destroy(header.object),
             Some(Request::DestroySurface)=> {
                 if let Some(c)=clients.iter_mut().find(|c| c.conn==conn && c.surface==header.object) {
                     if multi || c.buffers.surface.frame.is_some() { c.lose_surface(); }
                     c.surface=0;
+                    c.title=crate::window_title::Title::default();
                     c.configure_queue.retire();
                     c.destroyed=multi;
                 }
@@ -879,6 +890,7 @@ pub(super) fn handle_client_payload(
         for row in clients.iter_mut().filter(|row| row.conn==conn) {
             if was_multi || row.buffers.surface.frame.is_some() { row.lose_surface(); }
             row.surface=0;
+            row.title=crate::window_title::Title::default();
             row.configure_queue.retire();
             row.destroyed=was_multi;
         }

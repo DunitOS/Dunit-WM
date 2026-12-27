@@ -454,6 +454,12 @@ pub(super) fn paint(c: Context<'_>) -> bool {
                 ] {
                     sig = fnv_mix(sig, v);
                 }
+                // A title-only update changes pixels under higher glass,
+                // even though the client's committed content did not change.
+                if let Some(title)=bw_win.title.as_str(){
+                    sig=fnv_mix(sig,1+title.len() as u64);
+                    for &byte in title.as_bytes(){sig=fnv_mix(sig,u64::from(byte));}
+                }else{sig=fnv_mix(sig,0);}
             }
             let hit = blur_cache.matches(sig, rect);
             blur_target = Some((pos, rect, sig, hit));

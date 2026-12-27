@@ -45,3 +45,20 @@ two tiles, plus live memory status and a shortcut to the installed Settings app.
 The memory row opens System Monitor if available. Both switch presentations call
 the same handlers. The popup is clamped
 to its output, including when anchored near the right screen edge.
+
+
+### Native window titles
+
+The existing GUI-v1 `SET_TITLE` changes the visual titlebar label of the
+authenticated connection's exact surface only. It accepts the existing
+bounded UTF-8 protocol value (160 bytes); control and directional-format
+characters are replaced by spaces for single-line display. An empty display
+title uses the application's installed registry name (or the existing generic
+Window fallback). A title is not an app identity, permission, launch target,
+session key or shell policy input. The app registry retains its authority over
+icons, switcher/panel labels, workspace rules and persistence.
+
+The title remains with its surface across ordinary unmap/remap, and is cleared
+when that surface is destroyed or replaced. A title-only acknowledgement
+invalidates retained visual metadata independently of committed client pixels,
+including the backdrop cache for glass above the titlebar.

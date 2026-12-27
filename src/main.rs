@@ -121,6 +121,7 @@ use window_session::Session;
 mod window_lifecycle;
 mod related_surface;
 mod window_model;
+mod window_title;
 use window_model::*;
 mod window_gesture;
 use window_gesture::Capture;

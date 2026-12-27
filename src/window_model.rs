@@ -284,6 +284,8 @@ pub(super) struct Win {
     pub(super) id: crate::window_identity::WindowId,
     pub(super) surface: Option<crate::surface_image::SurfaceKey>,
     pub(super) related: Option<crate::related_surface::Relation>,
+    /// Per-surface visual metadata; registry identity remains Win.app.
+    pub(super) title: crate::window_title::Title,
     pub(super) motion: Option<Motion>,
     pub(super) pid: u32,
     pub(super) persist_geometry: bool,
@@ -352,7 +354,7 @@ impl Win {
         let related=client.relation.and_then(|r|crate::related_surface::Relation::new(client.conn,r));
         let popup=related.is_some_and(|r|r.popup);
         Self {
-            id, surface: client.surface_key(), related,
+            id, surface: client.surface_key(), related, title:client.title.clone(),
             pid: client.pid, persist_geometry:client.features&gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1==0,
             cx: origin.0, cy: origin.1, sw, sh,
             surface_w: sw, surface_h: sh, desired_size: None,

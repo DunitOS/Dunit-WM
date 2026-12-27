@@ -363,6 +363,7 @@ impl Environment<'_> {
                 continue;
             }
             if let Some(c) = clients.iter().find(|c| c.owns_window(w)) {
+                w.title = c.title.clone();
                 w.buf_ptr = c.buf_ptr;
                 w.buf_size = c.buf_size;
                 w.surface_w = c.surf_w as i32;

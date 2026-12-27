@@ -272,7 +272,7 @@ pub fn paint_with_blur_cache(
             } else {
                 theme.title_text_unfocused & 0x00FF_FFFF
             };
-            let title = win_title(&apps, w.app);
+            let title = w.title.display(win_title(&apps,w.app));
             let clip = skin.title_rect((w.cx, w.cy, w.sw, w.sh), w.title_h, w.traffic_lights);
             let tx = if w.traffic_lights {
                 (w.cx + (w.sw - text_width_ttf(f, title, px)) / 2).max(clip.0)
