@@ -477,6 +477,7 @@ pub(super) struct ClientState {
     pub(super) pid: u32,
     pub(super) conn: gui_protocol_v1::server::ConnId,
     pub(super) features: u64,
+    screen_seen: Option<gui_protocol_v1::wire::ScreenInfo>,
     pub(super) pointer_effective: gui_protocol_v1::control::PointerMode,
     pub(super) pointer_request: Option<gui_protocol_v1::control::PointerRequest>,
     pub(super) slot_x: u32,
@@ -524,6 +525,7 @@ impl ClientState {
             pid: 0,
             conn: 0,
             features: 0,
+            screen_seen: None,
             pointer_request: None,
             pointer_effective: gui_protocol_v1::control::PointerMode::Normal,
             slot_x: 0,
@@ -645,8 +647,30 @@ pub(super) fn handle_client_payload(
         c.configure_queue.retire();
     }
     refresh_client(server,c);
-    for reply in &replies { libdunit::ipc_send(c.pid,reply); }
+    for reply in &replies {
+        if libdunit::ipc_send(c.pid,reply) == reply.len() as isize
+            && opcode_of(reply) == Some(Opcode::ScreenInfo)
+        {
+            // The initial snapshot is emitted as part of HELLO exchange.
+            c.screen_seen = server.screen_info();
+        }
+    }
 }
+
+/// Retry one latest committed snapshot per active client. Failed sends never
+/// mark it delivered or replay an obsolete serial. No messages to old clients.
+pub(super) fn send_screen_updates(server: &mut Server, clients: &mut [ClientState]) {
+    let Some(info) = server.screen_info() else { return; };
+    for client in clients {
+        if client.screen_seen == Some(info) { continue; }
+        if let Some(packet) = server.screen_info_packet(client.conn) {
+            if libdunit::ipc_send(client.pid, &packet) == packet.len() as isize {
+                client.screen_seen = Some(info);
+            }
+        }
+    }
+}
+
 
 pub(super) fn refresh_client(server:&Server,c:&mut ClientState) {
     let old=c.buffers.frame.map(|f|f.commit);

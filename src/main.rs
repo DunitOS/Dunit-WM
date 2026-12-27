@@ -169,6 +169,23 @@ struct PointerSession {
     pending_key: Option<libdunit::KeyEvent>,
 }
 
+/// One display today, rendered directly in framebuffer pixels (1:1 logical
+/// scale). Work area follows the actual reserved shell margins used for window
+/// placement, not any client surface or hard-coded screen resolution.
+fn publish_screen_info(server: &mut Server, clients: &mut [ClientState], bw: usize, bh: usize, ins: &Insets) {
+    use gui_protocol_v1::wire::{Rect, ScreenInfo};
+    let (Ok(w), Ok(h)) = (u32::try_from(bw), u32::try_from(bh)) else { return; };
+    // These are the same outer placement bounds supplied to Lua/window policy.
+    let (x, y, aw, ah) = desktop_actions::geometry_bounds(bw, bh, ins);
+    let (Ok(aw), Ok(ah)) = (u32::try_from(aw), u32::try_from(ah)) else { return; };
+    let info = ScreenInfo {
+        screen: Rect { x: 0, y: 0, w, h },
+        work_area: Rect { x, y, w: aw, h: ah },
+        scale_milli: 1000, // actual v1 compositor logical/pixel ratio, CONFIGURE.scale=1
+    };
+    if server.set_screen_info(info).is_ok() { send_screen_updates(server, clients); }
+}
+
 /// Return true when a display reload requires fresh framebuffer resources.
 fn run_desktop_session(
     server: &mut Server,
@@ -279,6 +296,9 @@ fn run_desktop_session(
         tray_size
     ));
     let mut ins = shell.insets;
+    // Before spawning or pumping real clients, so HELLO can carry the initial
+    // authoritative snapshot. Re-entry after mode changes updates live peers.
+    publish_screen_info(server, clients, bw, bh, &ins);
 
     // Load only enabled widget files; resolve the set again on reload.
     let mut desk_widgets = if compact { Vec::new() } else { resolve_desk_widgets(&cfg.settings.widgets) };
@@ -703,6 +723,7 @@ fn run_desktop_session(
                 // Refresh work-area insets with the shell configuration.
                 panel_edge = ncfg.settings.panel.pos;
                 ins = shell.insets;
+                publish_screen_info(server, clients, bw, bh, &ins);
                 anim_duration_ms = if fx.anim { fx.anim_ms as u32 } else { 0 };
                 // Every Win caches its own title_h/border (used by outer/contains):
                 // re-seed them so existing windows adopt the new geometry.
@@ -864,6 +885,7 @@ fn run_desktop_session(
         }
         shell.advance(animation_now);
         ins=shell.insets;
+        send_screen_updates(server, clients);
         let perf_input = performance.stamp();
         // Route every queued transition in order, bounded independently of
         // queue refill. A stationary pass still reconciles moved window geometry.
