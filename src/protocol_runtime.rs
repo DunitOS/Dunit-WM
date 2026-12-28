@@ -533,7 +533,8 @@ pub(super) fn legacy_target_pid(clients: &[ClientState], target: Option<WindowTa
         && !c.multi() && !c.surface_lost && c.buffers.surface.frame.is_some()).map(|c| c.pid)
 }
 pub(super) fn send_target_input(server:&mut Server,clients: &mut [ClientState], target: WindowTarget,
-                                kind: u8, x: i32, y: i32, value: u32, repeat:bool) {
+                                kind: u8, x: i32, y: i32, value: u32, repeat:bool,
+                                layout:Option<&settings::keyboard::KeyboardConfig>) {
     let Some(c)=clients.iter().find(|c|c.window_id==Some(target.id)
         && c.surface_key()==Some(target.surface) && !c.surface_lost) else {return;};
     if c.multi() {
@@ -545,10 +546,11 @@ pub(super) fn send_target_input(server:&mut Server,clients: &mut [ClientState], 
                 let delivered=packets.iter().any(|(conn,packet)| *conn==c.conn
                     && gui_protocol_v1::Header::decode(packet).is_ok_and(|h|h.object==c.surface));
                 route_events(server,clients,packets);
-                if delivered && pressed && (y&0x0e)==0 && (0x20..=0x7e).contains(&value) {
-                    let mut buf=[0u8;4];
-                    let text=(value as u8 as char).encode_utf8(&mut buf);
-                    emit_events(server,clients,|s|s.text_input(text));
+                if delivered && pressed {
+                    if let Some(ch)=layout.and_then(|l|l.committed(usage,y as u8,value)) {
+                        let mut buf=[0u8;4];
+                        emit_events(server,clients,|s|s.text_input(ch.encode_utf8(&mut buf)));
+                    }
                 }
             }
         }
@@ -1293,10 +1295,10 @@ pub(super) fn sync_keyboard_focus(
     emit_events(server,clients,|s|s.set_keyboard_focus(model_target,u32::from(modifiers)&0x3f));
     if let Some(change) = lifecycle.focus(next) {
         if let Some(target) = change.previous {
-            send_target_input(server,clients, target, IN_FOCUS_OUT, 0, 0, 0,false);
+            send_target_input(server,clients, target, IN_FOCUS_OUT, 0, 0, 0,false,None);
         }
         if let Some(target) = change.current {
-            send_target_input(server,clients, target, IN_FOCUS_IN, 0, 0, 0,false);
+            send_target_input(server,clients, target, IN_FOCUS_IN, 0, 0, 0,false,None);
         }
     }
 }

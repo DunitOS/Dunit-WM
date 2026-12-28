@@ -257,6 +257,8 @@ fn run_desktop_session(
         else {desktop_widgets_v2::DesktopWidgets::load(&cfg)};
     let mut widget_capture:Option<desktop_widgets_v2::Hit>=None;
     let mut policy = cfg.policy;
+    let mut keyboard_layout = cfg.keyboard;
+    libdunit::println(&alloc::format!("gui_server: keyboard text layout={}",keyboard_layout.layout()));
     let mut apps: Applications = cfg.apps;
     if cfg.settings.from_file {
         let path = if compact { settings::compact_desktop::DOCUMENT } else { settings::active_config_path() };
@@ -721,6 +723,8 @@ fn run_desktop_session(
                 hovered_component=None;
                 font = next_font;
                 policy = ncfg.policy;
+                keyboard_layout = ncfg.keyboard;
+                libdunit::println(&alloc::format!("gui_server: keyboard text layout={}",keyboard_layout.layout()));
                 for win in &mut wins {win.app=apps.apps.get(win.app as usize).and_then(|old|ncfg.apps.apps.iter().position(|new|new.id==old.id)).map(|index|index as u8).unwrap_or(u8::MAX);}
                 for client in clients.iter_mut(){client.app=apps.apps.get(client.app as usize).and_then(|old|ncfg.apps.apps.iter().position(|new|new.id==old.id)).map(|index|index as u8).unwrap_or(u8::MAX);}
                 apps = ncfg.apps;
@@ -1361,7 +1365,7 @@ fn run_desktop_session(
             if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
             let key_observation=keyboard_lifecycle.observe(ev.scancode,ev.pressed);
             if let Some(target)=key_observation.released_to {
-                send_target_input(server,clients,target,IN_KEY_UP,ev.scancode as i32,ev.mods as i32,0,false);
+                send_target_input(server,clients,target,IN_KEY_UP,ev.scancode as i32,ev.mods as i32,0,false,None);
             }
             if qs_open && ev.pressed && ev.scancode == SC_ESC {
                 qs_open = false;
@@ -1478,7 +1482,7 @@ fn run_desktop_session(
                 if let Some(target) = wins[wi].target() {
                     let lifecycle=clients.iter().find(|c|c.window_id==Some(target.id) && c.surface_key()==Some(target.surface)).is_some_and(|c|c.features&(gui_protocol_v1::wire::FEATURE_INPUT_LIFECYCLE|gui_protocol_v1::wire::FEATURE_MULTI_SURFACE_V1)!=0);
                     if !lifecycle || keyboard_lifecycle.deliver_make(ev.scancode,target,key_observation.fresh) {
-                        send_target_input(server,clients,target,IN_KEY,ev.scancode as i32,ev.mods as i32,ev.ascii as u32,!key_observation.fresh);
+                        send_target_input(server,clients,target,IN_KEY,ev.scancode as i32,ev.mods as i32,ev.ascii as u32,!key_observation.fresh,Some(&keyboard_layout));
                     }
                 }
             }
