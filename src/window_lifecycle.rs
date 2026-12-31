@@ -24,6 +24,7 @@ pub(super) fn reap(
     transfers: &mut transfer_runtime::Runtime,
     apps: &Applications,
     #[cfg(feature = "private-viewer-fixture")] mut lease: Option<&mut private_viewer::Lease>,
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")] mut wing_lease: Option<&mut private_wing_dwm::Lease>,
 ) {
     // Reap exited clients and release their protocol resources before creating more windows.
     {
@@ -79,6 +80,12 @@ pub(super) fn reap(
             #[cfg(feature = "private-viewer-fixture")]
             if let Some(lease) = lease.as_deref_mut() {
                 lease.reaped(pid, &st);
+            }
+            #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+            if let Some(lease)=wing_lease.as_deref_mut() {
+                let closed=server.connection(conn).is_none() && !clients.iter().any(|c|c.pid==pid)
+                    && !wins.iter().any(|w|w.pid==pid);
+                lease.reaped(pid,&st,closed);
             }
         }
     }

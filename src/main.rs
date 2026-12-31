@@ -79,7 +79,11 @@ mod compact_desktop;
 mod private_viewer;
 #[cfg(feature = "private-viewer-fixture")]
 mod private_viewer_catalog;
-#[cfg(not(feature = "private-viewer-fixture"))]
+#[cfg(feature = "private-wing-dwm-cohort-fixture")]
+mod private_wing_dwm;
+#[cfg(all(feature = "private-viewer-fixture",feature = "private-wing-dwm-cohort-fixture"))]
+compile_error!("private desktop leases are mutually exclusive");
+#[cfg(not(any(feature = "private-viewer-fixture",feature = "private-wing-dwm-cohort-fixture")))]
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: libdunit::RawArgv, env: libdunit::RawEnvp) -> ! {
     // Only the compact branch initializes the runtime argv/env. Preserve the
@@ -106,12 +110,49 @@ pub extern "C" fn _start(argc: usize, argv: libdunit::RawArgv, env: libdunit::Ra
     }
 }
 
+#[cfg(feature = "private-wing-dwm-cohort-fixture")]
+#[no_mangle]
+pub extern "C" fn _start(argc: usize, argv: libdunit::RawArgv, env: libdunit::RawEnvp) -> ! {
+    libdunit::init_runtime(argc, argv, env);
+    match private_wing_dwm::Lease::from_launch(env) {
+        Ok(lease) => bringup::start(lease),
+        Err(rc) => {
+            libdunit::println(&alloc::format!("[WING-DWM-LEASE] invalid private startup rc={rc}"));
+            libdunit::exit(1)
+        }
+    }
+}
+
 macro_rules! launch_from_direct_input {
-    ($lease:expr; $($arg:expr),+ $(,)?) => {{
-        #[cfg(not(feature = "private-viewer-fixture"))]
+    ($pointer:expr; $($arg:expr),+ $(,)?) => {{
+        #[cfg(not(any(feature = "private-viewer-fixture",feature = "private-wing-dwm-cohort-fixture")))]
         { try_launch($($arg),+) }
         #[cfg(feature = "private-viewer-fixture")]
-        { try_launch_private($($arg),+, $lease) }
+        { try_launch_private($($arg),+, $pointer.viewer_lease.as_mut()) }
+        #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+        { try_launch_wing($($arg),+, $pointer.wing_lease.as_mut()) }
+    }};
+}
+
+// Only the explicitly selected developer desktop changes fatal exits into
+// an orderly return; its outer owner must reap the actual UI before exiting.
+macro_rules! desktop_fatal {
+    ($pointer:expr) => {{
+        #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+        { $pointer.wing_fatal = true; return false; }
+        #[cfg(not(feature = "private-wing-dwm-cohort-fixture"))]
+        { libdunit::exit(1) }
+    }};
+}
+macro_rules! desktop_result {
+    ($pointer:expr, $value:expr, $label:literal) => {{
+        match $value {
+            Ok(value) => value,
+            Err(error) => {
+                libdunit::println(&alloc::format!(concat!("gui_server: FAIL ",$label," {}"),error));
+                desktop_fatal!($pointer)
+            }
+        }
     }};
 }
 
@@ -164,6 +205,10 @@ struct PointerSession {
     input: u32,
     #[cfg(feature = "private-viewer-fixture")]
     viewer_lease: Option<private_viewer::Lease>,
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+    wing_lease: Option<private_wing_dwm::Lease>,
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+    wing_fatal: bool,
     state: libdunit::MouseState,
     modifiers: u8,
     left: bool,
@@ -235,7 +280,7 @@ fn run_desktop_session(
     };
     if !libdunit::get_framebuffer(&mut fb) || fb.width == 0 || fb.height == 0 {
         libdunit::println("gui_server: no framebuffer for desktop session");
-        return false;
+        #[cfg(feature = "private-wing-dwm-cohort-fixture")] { pointer.wing_fatal=true; } return false;
     }
     let bw = fb.width as usize;
     let bh = fb.height as usize;
@@ -245,11 +290,11 @@ fn run_desktop_session(
         Err(error)=>{
             if compact {
                 libdunit::println(&alloc::format!("[INSTALLED-DWM] packaged shell failed: {}", error));
-                return false;
+                #[cfg(feature = "private-wing-dwm-cohort-fixture")] { pointer.wing_fatal=true; } return false;
             }
             libdunit::println(&alloc::format!("gui_server: boot shell rejected {}; recovering packaged desktop",error));
             cfg=settings::load_document_from("/assets/dwm/default.toml").and_then(|text|settings::validate_document(&text)).unwrap_or_else(|_|settings::Config::defaults());
-            match shell_runtime::Shell::prepare(&cfg,bw,bh){Ok(shell)=>shell,Err(error)=>{libdunit::println(&alloc::format!("gui_server: packaged shell unavailable {}",error));return false;}}
+            match shell_runtime::Shell::prepare(&cfg,bw,bh){Ok(shell)=>shell,Err(error)=>{libdunit::println(&alloc::format!("gui_server: packaged shell unavailable {}",error));#[cfg(feature = "private-wing-dwm-cohort-fixture")] { pointer.wing_fatal=true; } return false;}}
         }
     };
     let mut theme=shell.palette;let mut ly=shell.layout;let mut skin=shell.visuals;
@@ -373,9 +418,9 @@ fn run_desktop_session(
     };
     if compact && (font.is_none() || wallpaper.is_none() || logo.is_none() || icon_count != apps.apps.len()) {
         libdunit::println("[INSTALLED-DWM] incomplete packaged resources");
-        return false;
+        #[cfg(feature = "private-wing-dwm-cohort-fixture")] { pointer.wing_fatal=true; } return false;
     }
-    if let Err(error)=shell.prepare_text(font.as_ref(),&apps,&ly){libdunit::println(&alloc::format!("gui_server: shell font cache rejected {}",error));return false;}
+    if let Err(error)=shell.prepare_text(font.as_ref(),&apps,&ly){libdunit::println(&alloc::format!("gui_server: shell font cache rejected {}",error));#[cfg(feature = "private-wing-dwm-cohort-fixture")] { pointer.wing_fatal=true; } return false;}
     if font.is_some() {
         libdunit::println("gui_server: shell font loaded (TTF)");
     } else {
@@ -543,9 +588,7 @@ fn run_desktop_session(
     let mut pending_presentation = None;
     let mut render=cfg.render;
     loop {
-        let frame_start=frame_runtime::monotonic_ns().unwrap_or_else(|error|{
-            libdunit::println(&alloc::format!("gui_server: FAIL frame clock {}",error));libdunit::exit(1)
-        });
+        let frame_start=desktop_result!(pointer,frame_runtime::monotonic_ns(),"frame clock");
         #[cfg(feature="native-multi-surface")]
         server.tick(frame_start);
         performance.begin_work();
@@ -563,7 +606,7 @@ fn run_desktop_session(
         for client in clients.iter(){transfers.peer(client.pid,client.features&gui_protocol_v1::wire::FEATURE_DATA_TRANSFER!=0);}
         transfers.tick(animation_now);
         if let Err(error)=pump_clients(server, clients, &mut reload_requested, &mut notify_requests, &mut performance,transfers,None){
-            libdunit::println(&alloc::format!("gui_server: FAIL protocol pump {}",error));libdunit::exit(1);
+            libdunit::println(&alloc::format!("gui_server: FAIL protocol pump {}",error));desktop_fatal!(pointer);
         }
         performance.finish(performance::Stage::Pump, perf_pump);
         retire_disconnected_multi(server,clients);
@@ -787,10 +830,14 @@ fn run_desktop_session(
             ));
         }
 
+        #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+        if let Some(lease)=pointer.wing_lease.as_mut() { lease.poll(server,desktop_ready_announced); }
         window_lifecycle::reap(server, clients, &mut wins, &mut z, &mut drag,
             &mut pressed_win, &mut input_focus, &mut switcher, transfers, &apps,
             #[cfg(feature = "private-viewer-fixture")]
             pointer.viewer_lease.as_mut(),
+            #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+            pointer.wing_lease.as_mut(),
         );
 
         window_lifecycle::Environment {
@@ -915,9 +962,7 @@ fn run_desktop_session(
         if pointer_modes.take_cancelled(){drag=None;pressed_win=None;input_focus=None;last_lx=i32::MIN;}
         pointer_modes.state.bound(pointer_modes.bounds(&wins,(bw,bh)));
         let mut batch=frame_pacing::InputBatch::new();
-        let mut pointer_sample=batch.next(||libdunit::pointer::read_with_motion(pointer.input)).unwrap_or_else(|error|{
-            libdunit::println(&alloc::format!("gui_server: FAIL pointer queue read {}",error));libdunit::exit(1)
-        });
+        let mut pointer_sample=desktop_result!(pointer,batch.next(||libdunit::pointer::read_with_motion(pointer.input)),"pointer queue read");
         let (mx,my,wx,wy,menu_view,menu_org,menu_ly,qs_applet,qs_edge)=loop {
         let mut m = pointer.state;
         m.wheel = 0;
@@ -1072,6 +1117,10 @@ fn run_desktop_session(
             menu_open = false;
             if let Some(i) = chosen {
                 if let Some(ri) = menu_entries.get(i).copied() {
+                    #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+                    try_launch_wing(server,clients,&apps,ri,current_ws,&mut next_id,
+                        ly.max_windows,&mut notifs,&notifications,animation_now,pointer.wing_lease.as_mut());
+                    #[cfg(not(feature = "private-wing-dwm-cohort-fixture"))]
                     try_launch(
                         server, clients, &apps, ri, current_ws, &mut next_id,
                         ly.max_windows, &mut notifs, &notifications, animation_now,
@@ -1123,7 +1172,7 @@ fn run_desktop_session(
                                 libdunit::println(&alloc::format!("gui_server: restored pid={}",wins[wi].pid));
                             }
                             raise_window(&mut z,wi);
-                        } else {launch_from_direct_input!(pointer.viewer_lease.as_mut();
+                        } else {launch_from_direct_input!(pointer;
                             server,clients,&apps,ri,current_ws,&mut next_id,ly.max_windows,&mut notifs,&notifications,animation_now);}
 
                     }
@@ -1339,9 +1388,7 @@ fn run_desktop_session(
             send_window_scroll(server,clients,focused.map(|wi|&wins[wi]),hit,m.wheel,pointer.modifiers);
         }
 
-        pointer_sample=batch.next(||libdunit::pointer::read_with_motion(pointer.input)).unwrap_or_else(|error|{
-            libdunit::println(&alloc::format!("gui_server: FAIL pointer queue read {}",error));libdunit::exit(1)
-        });
+        pointer_sample=desktop_result!(pointer,batch.next(||libdunit::pointer::read_with_motion(pointer.input)),"pointer queue read");
         if pointer_sample.is_none(){break (mx,my,wx,wy,menu_view,menu_org,menu_ly,qs_applet,qs_edge);}
         };
         let focused=keyboard_window(&wins,&z,current_ws);
@@ -1437,7 +1484,7 @@ fn run_desktop_session(
                         SC_ENTER => {
                             menu_open = false;
                             if let Some(ri) = menu_entries.get(menu_sel).copied() {
-                                launch_from_direct_input!(pointer.viewer_lease.as_mut();
+                                launch_from_direct_input!(pointer;
                                     server, clients, &apps, ri, current_ws, &mut next_id,
                                     ly.max_windows, &mut notifs, &notifications, animation_now,
                                 );
@@ -1724,10 +1771,7 @@ fn run_desktop_session(
             transfers.input(legacy_target_pid(clients,keyboard_lifecycle.current()), pressed_win.filter(|i| wins[*i].alive && pointer.state.left()).map(|i| wins[i].pid));
             transfers.flush();
             let wait = frame_runtime::FrameWait { deadline, commit_wake_after: None, keyboard_check: None };
-            let _ = frame_runtime::wait_for_frame(wait, |_| false, server, clients, &mut reload_requested, &mut notify_requests, &mut performance, transfers).unwrap_or_else(|error| {
-                libdunit::println(&alloc::format!("gui_server: FAIL frame wait {}", error));
-                libdunit::exit(1);
-            });
+            let _ = desktop_result!(pointer,frame_runtime::wait_for_frame(wait, |_| false, server, clients, &mut reload_requested, &mut notify_requests, &mut performance, transfers),"frame wait");
             continue;
         }
 
@@ -1889,16 +1933,20 @@ fn run_desktop_session(
                     transfers,
                     performance: &mut performance,
                     desktop_ready_announced: &mut desktop_ready_announced,
+                    #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+                    fatal_present: &mut pointer.wing_fatal,
                     cursor_rect: &mut damage_cache.cursor_rect,
                     cursor_under: &mut damage_cache.cursor_under,
                     optical: &mut damage_cache.optical,
                     present_scratch: &mut damage_cache.present,
                     damage_trace,
                 });
+                #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+                if pointer.wing_fatal { return false; }
                 if retired_shared {
                     if !scanout.retire_hardware_path(&mut damage_cache) {
                         libdunit::println("gui_server: FAIL retire hardware cursor");
-                        libdunit::exit(1);
+                        desktop_fatal!(pointer);
                     }
                     #[cfg(feature="private-g3-glass")]
                     libdunit::println("[G3-RECOVERY] compositor full legacy present; software cursor next frame");
@@ -1937,10 +1985,7 @@ fn run_desktop_session(
         ));
         let wait = frame_runtime::FrameWait { deadline, commit_wake_after, keyboard_check };
         let visible = |window_id| wins.iter().any(|w| w.shell_id() == window_id && w.alive && !w.minimized && w.ws == current_ws);
-        pointer.pending_key = frame_runtime::wait_for_frame(wait, visible, server, clients, &mut reload_requested, &mut notify_requests, &mut performance, transfers).unwrap_or_else(|error| {
-            libdunit::println(&alloc::format!("gui_server: FAIL frame wait {}", error));
-            libdunit::exit(1);
-        });
+        pointer.pending_key = desktop_result!(pointer,frame_runtime::wait_for_frame(wait, visible, server, clients, &mut reload_requested, &mut notify_requests, &mut performance, transfers),"frame wait");
         if pointer.pending_key.is_some() {
             pending_presentation = Some(deadline);
         }

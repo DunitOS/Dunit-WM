@@ -991,6 +991,8 @@ pub(super) fn spawn_client_args(
     server:&mut Server,id:u32,slot_x:u32,slot_y:u32,app_idx:u8,
     entry:&settings::AppEntry,terminal:Option<&str>,arguments:&[&str],
 )->Option<ClientState>{
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+    if private_wing_dwm::reserved_entry(entry) { return None; }
     let (exec, command) = match entry.kind {
         settings::AppKind::Gui => (entry.exec.as_str(), None),
         settings::AppKind::Cli | settings::AppKind::Tui => (terminal?, Some(entry.exec.as_str())),
@@ -1077,6 +1079,56 @@ pub(super) fn try_launch_private(
         })
 }
 
+#[cfg(feature = "private-wing-dwm-cohort-fixture")]
+pub(super) fn try_launch_wing(
+    server:&mut Server, clients:&mut Vec<ClientState>, apps:&Applications, ri:usize,
+    current_ws:usize, next_id:&mut u32, max_windows:usize, notifs:&mut Vec<Toast>,
+    notifications:&settings::Notifications, now_ms:u64,
+    lease:Option<&mut private_wing_dwm::Lease>,
+) -> bool {
+    let Some(entry)=apps.apps.get(ri) else { return false; };
+    if !private_wing_dwm::reserved_entry(entry) {
+        return try_launch(server,clients,apps,ri,current_ws,next_id,max_windows,notifs,notifications,now_ms);
+    }
+    let Some(lease)=lease.filter(|l| l.matches(entry)) else { return false; };
+    let launched=try_launch_with(server,clients,apps,ri,current_ws,next_id,max_windows,notifs,notifications,now_ms,
+        |server,id,x,y,app_idx,_entry,_terminal| {
+            #[cfg(feature="native-multi-surface")]
+            server.tick(frame_runtime::monotonic_ns().unwrap_or(0));
+            let conn=server.connect()?;
+            let Some(pid)=lease.spawn(server,conn) else {
+                server.disconnect_peer(conn);
+                return None;
+            };
+            #[cfg(feature = "private-wing-dwm-cohort-bootstrap-test")]
+            if let Err(rc)=private_wing_dwm::wrong_sender_test(pid) {
+                server.disconnect_peer(conn);
+                lease.fail(server,rc);
+                return None;
+            }
+            if !lease.may_bootstrap(server,pid,conn) {
+                server.disconnect_peer(conn);
+                return None;
+            }
+            let hs=gui_protocol_v1::control::Bootstrap { compositor:libdunit::get_pid(),client:id }.encode();
+            let rc=libdunit::ipc_send(pid,&hs);
+            if rc!=hs.len() as isize {
+                server.disconnect_peer(conn);
+                lease.fail(server,rc);
+                return None;
+            }
+            let mut c=ClientState::empty();
+            c.pid=pid; c.conn=conn; c.slot_x=x; c.slot_y=y; c.app=app_idx;
+            Some(c)
+        });
+    if !launched { return false; }
+    let (pid,conn)={ let c=clients.last().expect("actual inserted selected child"); (c.pid,c.conn) };
+    // Report only after actual ClientState insertion by the real launcher.
+    // On report failure retain that state to let the real reap path remove
+    // every associated surface/window, while the lease kills/disconnects.
+    lease.registered(server,pid,conn)
+}
+
 fn try_launch_with(
     server: &mut Server, clients: &mut Vec<ClientState>, apps: &Applications, ri: usize,
     current_ws: usize, next_id: &mut u32, max_windows: usize, notifs: &mut Vec<Toast>,
@@ -1112,6 +1164,7 @@ fn try_launch_with(
 pub(super) fn serve_two_clients(
     input: u32,
     #[cfg(feature = "private-viewer-fixture")] lease: private_viewer::Lease,
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")] lease: private_wing_dwm::Lease,
 ) -> bool {
     let cfg = if crate::compact_desktop::active() {
         crate::compact_desktop::config()
@@ -1151,6 +1204,8 @@ pub(super) fn serve_two_clients(
         input,
         #[cfg(feature = "private-viewer-fixture")]
         viewer_lease: Some(lease),
+        #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+        wing_lease: Some(lease),
         ..PointerSession::default()
     };
     while run_desktop_session(
@@ -1165,6 +1220,10 @@ pub(super) fn serve_two_clients(
         &mut argb_blit_logged,
     ) {}
 
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+    if let Some(lease)=pointer.wing_lease.as_mut() { lease.shutdown(&mut server,&mut clients,&mut transfers); }
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+    if pointer.wing_fatal { libdunit::exit(1); }
     for c in clients.iter().filter(|c| c.primary) {
         let mut status = libdunit::WaitStatus::empty();
         for _ in 0..50 {

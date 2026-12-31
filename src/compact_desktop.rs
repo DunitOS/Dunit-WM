@@ -19,7 +19,7 @@ pub(super) fn config() -> settings::Config {
     }
 }
 
-#[cfg(not(feature = "private-viewer-fixture"))]
+#[cfg(not(any(feature = "private-viewer-fixture",feature = "private-wing-dwm-cohort-fixture")))]
 pub(super) fn start() -> ! {
     // All operations are existing capabilities; attempting this executable/arg
     // through ordinary spawn is an explicit denial, even if the seat is free.

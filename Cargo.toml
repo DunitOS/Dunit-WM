@@ -18,6 +18,8 @@ native-scoped-text-clipboard = ["native-multi-surface"]
 private-g3-probe = []
 private-g3-glass = ["private-g3-probe"]
 private-viewer-fixture = ["libdunit/private-viewer-fixture"]
+private-wing-dwm-cohort-fixture = ["libdunit/private-wing-dwm-cohort-fixture"]
+private-wing-dwm-cohort-bootstrap-test = ["private-wing-dwm-cohort-fixture"]
 
 [dependencies]
 dunit_component = { path = "../../../runtime/dunit-component" }

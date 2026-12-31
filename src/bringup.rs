@@ -2,6 +2,7 @@
 use super::*;
 pub(super) fn start(
     #[cfg(feature = "private-viewer-fixture")] lease: private_viewer::Lease,
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")] lease: private_wing_dwm::Lease,
 ) -> ! {
     libdunit::println("gui_server: start");
 
@@ -46,6 +47,12 @@ pub(super) fn start(
         libdunit::println("gui_server: input master acquired");
     } else {
         libdunit::println("gui_server: input master unavailable");
+    }
+
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+    if display <= 0 || input <= 0 {
+        libdunit::println("[WING-DWM-LEASE] exclusive display/input unavailable");
+        libdunit::exit(1)
     }
 
     // 4) Shared-buffer capability smoke (M3 item 1): allocate a zero-copy shared
@@ -204,7 +211,7 @@ pub(super) fn start(
     //    framebuffer at separate slots. Neither client holds display/input.
     // serve_two_clients() emits "served two untrusted clients OK" itself (right
     // before it holds the composited frame on screen); only report failure here.
-    if !serve_two_clients(input as u32, #[cfg(feature = "private-viewer-fixture")] lease) {
+    if !serve_two_clients(input as u32, #[cfg(feature = "private-viewer-fixture")] lease, #[cfg(feature = "private-wing-dwm-cohort-fixture")] lease) {
         libdunit::println("gui_server: FAIL serving clients");
     }
 

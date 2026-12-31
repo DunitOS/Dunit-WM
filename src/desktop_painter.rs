@@ -70,6 +70,8 @@ pub(super) struct Context<'a> {
     pub transfers: &'a transfer_runtime::Runtime,
     pub performance: &'a mut performance::Profiler,
     pub desktop_ready_announced: &'a mut bool,
+    #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+    pub fatal_present: &'a mut bool,
     pub cursor_rect: &'a mut Option<(i32, i32, usize, usize)>,
     pub cursor_under: &'a mut Vec<u32>,
     pub optical: &'a mut crate::damage_plan::PixelSnapshot,
@@ -265,6 +267,8 @@ pub(super) fn paint(c: Context<'_>) -> bool {
         transfers,
         performance,
         desktop_ready_announced,
+        #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+        fatal_present,
         cursor_rect,
         cursor_under,
         optical,
@@ -1425,6 +1429,9 @@ pub(super) fn paint(c: Context<'_>) -> bool {
     }
     if present_result != 0 {
         libdunit::println("gui_server: FAIL framebuffer present");
+        #[cfg(feature = "private-wing-dwm-cohort-fixture")]
+        { *fatal_present=true; return false; }
+        #[cfg(not(feature = "private-wing-dwm-cohort-fixture"))]
         libdunit::exit(1);
     }
     if !*desktop_ready_announced {
