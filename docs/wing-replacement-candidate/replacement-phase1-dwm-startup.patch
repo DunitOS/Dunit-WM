@@ -1,0 +1,88 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 6fad4a0..7e46bbe 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -19,6 +19,7 @@ private-g3-probe = []
+ private-g3-glass = ["private-g3-probe"]
+ private-viewer-fixture = ["libdunit/private-viewer-fixture"]
+ private-wing-dwm-cohort-fixture = ["libdunit/private-wing-dwm-cohort-fixture"]
++private-wing-replacement-fixture = ["private-wing-dwm-cohort-fixture", "libdunit/private-wing-replacement-fixture"]
+ private-wing-dwm-cohort-bootstrap-test = ["private-wing-dwm-cohort-fixture"]
+ 
+ [dependencies]
+diff --git a/src/private_wing_dwm.rs b/src/private_wing_dwm.rs
+index 1e30f27..211f5ef 100644
+--- a/src/private_wing_dwm.rs
++++ b/src/private_wing_dwm.rs
+@@ -3,6 +3,8 @@
+ use alloc::{format, vec::Vec};
+ use libdunit::{self as sys, private_wing_dwm_fixture as wire, WaitStatus};
+ use libdunit::process::{self, WingCohortLaunch};
++#[cfg(feature = "private-wing-replacement-fixture")]
++use libdunit::private_wing_replacement_fixture as replacement;
+ use super::{ClientState, Server, settings, transfer_runtime};
+ use gui_protocol_v1::server::ConnId;
+ 
+@@ -120,6 +122,8 @@ struct Child {
+ 
+ pub(super) struct Lease {
+     ends: [Option<u32>;3],
++    #[cfg(feature = "private-wing-replacement-fixture")]
++    replacement_end: Option<u32>,
+     report: Option<u32>,
+     ready: bool,
+     consumed: bool,
+@@ -138,7 +142,22 @@ impl Lease {
+                 return Err(sys::EACCES);
+             }
+         }
+-        if sys::argc()!=2 || sys::arg(0)!=Some(wire::DWM) || sys::arg(1)!=Some(wire::DWM_ARG)
++        #[cfg(feature = "private-wing-replacement-fixture")]
++        let replacement_requested = if sys::argc()==3 && sys::arg(2)==Some(replacement::ARG) {
++            let fd=replacement::DWM_UI_SOURCE;
++            if sys::syscall3(sys::SYSCALL_FCNTL,fd as usize,1,1)!=0 || !typed_open(fd) {
++                return Err(sys::EACCES);
++            }
++            if !replacement::exact_catalog(&sys::read_binary_checked(replacement::CATALOG,512)?) {
++                return Err(sys::EACCES);
++            }
++            true
++        } else { false };
++        #[cfg(feature = "private-wing-replacement-fixture")]
++        let argc_valid = sys::argc()==2 || replacement_requested;
++        #[cfg(not(feature = "private-wing-replacement-fixture"))]
++        let argc_valid = sys::argc()==2;
++        if !argc_valid || sys::arg(0)!=Some(wire::DWM) || sys::arg(1)!=Some(wire::DWM_ARG)
+             || sys::get_pid()<=1 || sys::process_launch_state_v1()!=sys::PROCESS_LAUNCH_ORDINARY as isize
+             || (!env.is_null() && !unsafe { *env }.is_null()) {
+             return Err(sys::EINVAL);
+@@ -150,6 +169,8 @@ impl Lease {
+         sys::println("[WING-DWM-LEASE] ordinary startup exact fixed typed endpoints CLOEXEC");
+         Ok(Self {
+             ends: wire::UI_SOURCES.map(Some), report: Some(wire::REPORT_FD),
++            #[cfg(feature = "private-wing-replacement-fixture")]
++            replacement_end: replacement_requested.then_some(replacement::DWM_UI_SOURCE),
+             ready:false, consumed:false, canceled:false, failure_reported:false, child:None,
+         })
+     }
+@@ -165,6 +186,8 @@ impl Lease {
+     fn close_sources(&mut self) -> bool {
+         let mut ok=true;
+         for fd in &mut self.ends { ok &= close(fd); }
++        #[cfg(feature = "private-wing-replacement-fixture")]
++        { ok &= close(&mut self.replacement_end); }
+         ok
+     }
+ 
+@@ -263,7 +286,10 @@ impl Lease {
+             return None;
+         }
+         self.consumed=true;
+-        let rc=process::spawn_with_wing_role(wire::UI,WingCohortLaunch::DwmUi);
++        let role=WingCohortLaunch::DwmUi;
++        #[cfg(feature = "private-wing-replacement-fixture")]
++        let role=if self.replacement_end.is_some(){WingCohortLaunch::DwmUiWithReplacement}else{role};
++        let rc=process::spawn_with_wing_role(wire::UI,role);
+         let pid=u32::try_from(rc).ok().filter(|&p|p>1 && p!=u32::MAX);
+         if let Some(pid)=pid {
+             self.child=Some(Child { pid,conn,registered:false,kill_sent:false });

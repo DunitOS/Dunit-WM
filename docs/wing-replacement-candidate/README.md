@@ -1,0 +1,3 @@
+# Bounded Wing replacement DWM source-only handoff
+
+The tracked patch is based on DWM `a1891a155810a71b8cb94b620b862724be0184ec`. The exact separate developer native DWM source compiled and linked the real native release ELF SHA256 `8491d9a859af4104e03f7f101988ec15b03c7ddb300fcc4f4b6ce0643a6e592b`. This is not activated in main, no actual combined WPE/PCM replacement guest proof. Preserve exact DWM startup ownership and selected one-shot UI role, private sidecar validation, no generic launch/FD transfer, no new ABI or graphics privileges. Coordinate the combined opt-in supervisor and actual replacement with DunitOS and Wing-Browser; preserve original stock and historical gates. Do not change the DunitOS gitlink to an unqualified merged activation.
