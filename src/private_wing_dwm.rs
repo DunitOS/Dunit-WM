@@ -119,7 +119,7 @@ struct Child {
 }
 
 pub(super) struct Lease {
-    ends: [Option<u32>;3],
+    ends: [Option<u32>;wire::UI_SOURCES.len()],
     report: Option<u32>,
     ready: bool,
     consumed: bool,
