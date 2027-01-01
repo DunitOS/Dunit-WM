@@ -23,6 +23,8 @@ private-wing-dwm-web-replacement = ["private-wing-dwm-cohort-fixture", "libdunit
 private-wing-dwm-cohort-bootstrap-test = ["private-wing-dwm-cohort-fixture"]
 
 [dependencies]
+dunit = { path = "../../../runtime/dunit" }
+dunit_install_ui = { path = "../../../runtime/dunit-install-ui" }
 dunit_component = { path = "../../../runtime/dunit-component" }
 dunit_render = { path = "../../../runtime/dunit-render" }
 dunit_image = { path = "../../dunit_image" }

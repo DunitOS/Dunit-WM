@@ -79,6 +79,7 @@ mod compact_desktop;
 mod private_viewer;
 #[cfg(feature = "private-viewer-fixture")]
 mod private_viewer_catalog;
+mod live_welcome;
 #[cfg(feature = "private-wing-dwm-cohort-fixture")]
 mod private_wing_dwm;
 #[cfg(all(feature = "private-viewer-fixture",feature = "private-wing-dwm-cohort-fixture"))]
@@ -455,7 +456,7 @@ fn run_desktop_session(
     // but never repeat the initial isolation/resize proof.
     if first_baseline.is_some() {
         *isolation_proven = crate::bringup::present_clients(
-            server, clients, &apps, &skin, pending_notifies, &mut pending_reload, transfers,
+            server, clients, &apps, &skin, (bw,bh), pending_notifies, &mut pending_reload, transfers,
         );
     }
 

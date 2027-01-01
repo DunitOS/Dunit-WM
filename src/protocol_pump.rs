@@ -10,6 +10,7 @@ pub(super) fn pump_clients(
     transfers: &mut transfer_runtime::Runtime,
     deadline: Option<frame_pacing::FrameDeadline>,
 ) -> Result<(), isize> {
+    crate::live_welcome::reap();
     let mut rx = [0u8; 256];
     let mut sender: u32 = 0;
     for _ in 0..64 {

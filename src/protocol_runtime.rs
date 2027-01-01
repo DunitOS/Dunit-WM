@@ -1017,6 +1017,22 @@ pub(super) fn spawn_client_args(
     finish_spawn(server, id, conn, pid, slot_x, slot_y, app_idx)
 }
 
+/// A separate launch path for the exact sealed Live client. The
+/// ordinary app/terminal spawn path never receives an installer descriptor.
+pub(super) fn spawn_live_welcome(
+    server:&mut Server,id:u32,slot_x:u32,slot_y:u32,app_idx:u8,
+)->Option<ClientState>{
+    let peer=crate::live_welcome::prepare()?;
+    let conn=server.connect()?;
+    let exec=dunit_install_ui::APP;
+    let arg=alloc::format!("--installer-fd={}",peer.0);
+    use libdunit::process::SpawnAction;
+    let pid=libdunit::process::spawn_args_env_actions(exec,&[exec,&arg],&["DUNIT_APP_ID=gui_welcome"],
+        &[SpawnAction::Dup{src:peer.0,dst:peer.0}]);
+    drop(peer);
+    finish_spawn(server,id,conn,pid,slot_x,slot_y,app_idx)
+}
+
 fn finish_spawn(
     server: &mut Server, id: u32, conn: gui_protocol_v1::server::ConnId, pid: isize,
     slot_x: u32, slot_y: u32, app_idx: u8,

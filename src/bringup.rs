@@ -322,6 +322,7 @@ pub(super) fn present_clients(
     clients: &mut Vec<ClientState>,
     apps: &Applications,
     skin: &dunit_style::shell::Visuals,
+    screen: (usize,usize),
     pending_notifies: &mut Vec<alloc::string::String>,
     reload_seen: &mut bool,
     transfers: &mut transfer_runtime::Runtime,
@@ -340,6 +341,12 @@ pub(super) fn present_clients(
             clients.push(c);
             next_id += 1;
         }
+    }
+    #[cfg(not(any(feature="private-viewer-fixture",feature="private-wing-dwm-cohort-fixture")))]
+    if let Some(c)=crate::protocol_runtime::spawn_live_welcome(server,next_id,(screen.0.saturating_sub(720)/2) as u32,(screen.1.saturating_sub(572)/2) as u32,
+        apps.apps.iter().position(|a|a.id=="gui_welcome"&&a.exec==dunit_install_ui::APP).map_or(0xff,|i|i as u8)){
+        clients.push(c);
+        libdunit::println("[WELCOME] Live DWM client started");
     }
     if clients.is_empty() {
         libdunit::println("gui_server: no startup apps to autostart");
