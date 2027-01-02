@@ -38,7 +38,7 @@ pub(super) struct Context<'a> {
     pub workspace_layer: &'a mut desktop_motion::Layer,
     pub widgets_enabled: bool,
     pub desk_widgets: &'a [DeskWidget],
-    pub desktop_widgets: &'a desktop_widgets_v2::DesktopWidgets,
+    pub desktop_widgets: &'a mut desktop_widgets_v2::DesktopWidgets,
     pub desktop_widget_stats: libdunit::SystemStats,
     pub desktop_widget_stats_valid: bool,
     pub mx: i32,
@@ -287,7 +287,7 @@ pub(super) fn paint(c: Context<'_>) -> bool {
     let ws_opacity_track =
         desktop_tracks.has(desktop_motion::WORKSPACE, lua_policy::Property::Opacity);
     let win_alpha = |w: &Win| -> i32 {
-        (animation::progress(animation_now, w.born, duration_ms, lua_ease_out).min(
+        (effects.entrance(w.shell_id(), animation_now, animation::progress(animation_now, w.born, duration_ms, lua_ease_out)).min(
             if ws_opacity_track {
                 255
             } else {
@@ -501,44 +501,51 @@ pub(super) fn paint(c: Context<'_>) -> bool {
     } else {
         [(0, 0, bw, bh), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)]
     };
-    if let Some(wp) = &wallpaper {
-        for &(sx, sy, sw, sh) in &strips {
-            if sw == 0 || sh == 0 {
-                continue;
-            }
-            if sw == bw && sx == 0 {
-                let start = sy * bw;
-                let end = (sy + sh) * bw;
-                back[start..end].copy_from_slice(&wp[start..end]);
-            } else {
-                for y in sy..sy + sh {
-                    let base = y * bw + sx;
-                    back[base..base + sw].copy_from_slice(&wp[base..base + sw]);
+    // Only a fully painted base is reusable. Partial strips can still contain
+    // pixels from the previous frame. Legacy cards sample live stats in paint.
+    let cache_base = backdrop_cover.is_none() && widgets_enabled
+        && desk_widgets.is_empty() && !desktop_widgets.empty();
+    let reused_base = cache_base && desktop_widgets.restore_base(back, bw, bh, scene_epoch, fx.blur);
+    if !reused_base {
+        if let Some(wp) = &wallpaper {
+            for &(sx, sy, sw, sh) in &strips {
+                if sw == 0 || sh == 0 {
+                    continue;
+                }
+                if sw == bw && sx == 0 {
+                    let start = sy * bw;
+                    let end = (sy + sh) * bw;
+                    back[start..end].copy_from_slice(&wp[start..end]);
+                } else {
+                    for y in sy..sy + sh {
+                        let base = y * bw + sx;
+                        back[base..base + sw].copy_from_slice(&wp[base..base + sw]);
+                    }
                 }
             }
-        }
-    } else if fx.gradient {
-        let top = shade(theme.desktop, skin.desktop_gradient_top);
-        let bot = shade(theme.desktop, skin.desktop_gradient_bottom);
-        let span = (bh as u32 - 1).max(1);
-        for &(sx, sy, sw, sh) in &strips {
-            if sw == 0 || sh == 0 {
-                continue;
+        } else if fx.gradient {
+            let top = shade(theme.desktop, skin.desktop_gradient_top);
+            let bot = shade(theme.desktop, skin.desktop_gradient_bottom);
+            let span = (bh as u32 - 1).max(1);
+            for &(sx, sy, sw, sh) in &strips {
+                if sw == 0 || sh == 0 {
+                    continue;
+                }
+                for y in sy..sy + sh {
+                    let row = 0xFF00_0000 | lerp_color(top, bot, (y as u32 * 255) / span);
+                    let base = y * bw + sx;
+                    back[base..base + sw].fill(row);
+                }
             }
-            for y in sy..sy + sh {
-                let row = 0xFF00_0000 | lerp_color(top, bot, (y as u32 * 255) / span);
-                let base = y * bw + sx;
-                back[base..base + sw].fill(row);
-            }
-        }
-    } else {
-        for &(sx, sy, sw, sh) in &strips {
-            if sw == 0 || sh == 0 {
-                continue;
-            }
-            for y in sy..sy + sh {
-                let base = y * bw + sx;
-                back[base..base + sw].fill(theme.desktop);
+        } else {
+            for &(sx, sy, sw, sh) in &strips {
+                if sw == 0 || sh == 0 {
+                    continue;
+                }
+                for y in sy..sy + sh {
+                    let base = y * bw + sx;
+                    back[base..base + sw].fill(theme.desktop);
+                }
             }
         }
     }
@@ -715,8 +722,11 @@ pub(super) fn paint(c: Context<'_>) -> bool {
         }
     }
 
-    if widgets_enabled {
+    if widgets_enabled && !reused_base {
         desktop_widgets.paint(&mut back,bw,bh,&theme,&fx,&skin,font,&mut blur_a,&mut blur_b);
+        if cache_base {
+            desktop_widgets.remember_base(back, bw, bh, scene_epoch, fx.blur);
+        }
     }
 
     // Paint windows bottom to top with window and workspace opacity.
@@ -850,8 +860,11 @@ pub(super) fn paint(c: Context<'_>) -> bool {
             255 - animation::progress(animation_now, *menu_closed_at, duration_ms, lua_ease_out)
         };
         let menu_blend = menu_opacity < 255 && workspace_layer.begin(&back);
-        let mprog =
-            animation::progress(animation_now, *menu_anim_tick, duration_ms, lua_ease_out) as i32; // 0..255
+        let mprog = if effects.profile.duration(lua_policy::motion::LAUNCHER_OPEN) > 0 {
+            255
+        } else {
+            animation::progress(animation_now, *menu_anim_tick, duration_ms, lua_ease_out) as i32
+        };
         let (mx0, my0, mw0, _) = menu_item_rect(&menu_ly, menu_org, 0);
         let full_h = menu_entries.len() as i32 * menu_ly.menu_item_h;
         let reveal_h = full_h * mprog / 255; // grow the card downward

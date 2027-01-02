@@ -131,6 +131,8 @@ impl Shell {
             running_apps: Vec::with_capacity(apps.apps.len()),
             running_scratch: Vec::with_capacity(apps.apps.len()),
             motion: crate::shell_motion::Tracks::default(),
+            dock_motion: crate::shell_motion::Tracks::default(),
+            dock_hover: None,
             animation_backing: Vec::new(),
             animation_now: 0,
             motion_rects: alloc::vec![(0,0,0,0);count],

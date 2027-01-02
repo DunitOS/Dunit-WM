@@ -86,6 +86,46 @@ impl Tracks {
         }
         Ok(())
     }
+    /// Start a group on the same frame as the input. Reverse a running
+    /// launcher from its displayed values, including partial opacity.
+    pub fn play(&mut self, profile: &crate::lua_policy::motion::Profile,
+        slot: u32, target: u32, now: u64, enabled: bool, backwards: bool)
+    {
+        use crate::lua_policy::motion::WORKSPACE;
+        for template in profile.tracks(slot) {
+            let mut action = template.clone();
+            action.target = target;
+            if !enabled { action.duration_ms = 0; }
+            if slot == WORKSPACE {
+                if backwards && action.property == Some(Property::TranslationX) {
+                    action.from = -action.from;
+                }
+            } else if let Some(track) = self.tracks.iter().find(|t|
+                t.target == target && Some(&t.property) == action.property.as_ref()
+                && now.saturating_sub(t.start) < t.duration as u64)
+            {
+                action.from = track.value(now);
+            }
+            // Profile curves are validated and desktop targets have a fixed
+            // property count below the component budget.
+            let _ = self.submit(&action, now);
+        }
+    }
+    /// Magnify the artwork towards the desktop. Input cells do not move.
+    pub fn dock_icon(&self, app: usize, base: Rect, edge: crate::animation::Edge, now: u64) -> Rect {
+        use crate::animation::Edge;
+        let (x, y, w, h) = base;
+        let (_, ty, width, height) = self.sample(app as u32, base, now).rect;
+        let lift = ty - y;
+        let (dx, dy) = match edge {
+            Edge::Bottom => (0, lift),
+            Edge::Top => (0, -lift),
+            Edge::Left => (-lift, 0),
+            Edge::Right => (lift, 0),
+        };
+        (x + (w-width)/2 + dx, y + (h-height)/2 + dy, width, height)
+    }
+
     pub fn since(&self, target: u32, property: Property, start: u64) -> bool {
         self.tracks
             .iter()

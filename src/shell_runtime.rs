@@ -77,6 +77,8 @@ pub struct Shell {
     running_apps: Vec<usize>,
     running_scratch: Vec<usize>,
     motion:crate::shell_motion::Tracks,
+    dock_motion: crate::shell_motion::Tracks,
+    dock_hover: Option<usize>,
     animation_backing:Vec<u32>,
     animation_now:u64,
     motion_rects:Vec<Rect>,
@@ -255,8 +257,25 @@ impl Shell {
                 [&c.normal,&c.hover,&c.focused].iter().any(|style|
                     dunit_style::shell::GlassMaterial::from_style(style).refraction>0)))
     }
+    pub fn hover_dock(&mut self, profile: &lua_policy::motion::Profile,
+        point: Option<(i32,i32)>, now: u64, enabled: bool)
+    {
+        use lua_policy::motion::{DOCK_ENTER, DOCK_LEAVE};
+        if profile.duration(DOCK_ENTER) == 0 { return; }
+        let next = point.filter(|_| enabled).and_then(|(x,y)| self.app_at(x,y));
+        if next == self.dock_hover { return; }
+        if let Some(old) = self.dock_hover {
+            self.dock_motion.play(profile, DOCK_LEAVE, old as u32, now, enabled, false);
+        }
+        if let Some(app) = next {
+            self.dock_motion.play(profile, DOCK_ENTER, app as u32, now, enabled, false);
+        }
+        self.dock_hover = next;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn reusable(&self,now:u64)->bool {
-        self.popup.is_none()&&!self.motion.animating(now)&&self.sampled_at!=u64::MAX
+        self.popup.is_none()&&!self.motion.animating(now)&&!self.dock_motion.animating(now)&&self.sampled_at!=u64::MAX
             &&(!self.config.components.iter().any(|c|matches!(c.kind,Kind::Tray|Kind::SystemMonitor|Kind::Clock))
                 ||now.saturating_sub(self.sampled_at)<self.stats_interval)
             &&self.config.components.iter().enumerate().all(|(i,c)|match c.kind {
@@ -436,17 +455,22 @@ impl Shell {
         }None
     }
     pub fn app_target(&self, app: usize, _apps: &Applications) -> Option<Rect> {
+        self.dock_target(app).map(|(rect, _)| rect)
+    }
+    pub fn dock_target(&self, app: usize) -> Option<(Rect, animation::Edge)> {
         for p in &self.panels {
             for cell in &p.cells {
                 let c = &self.config.components[cell.component];
                 if matches!(c.kind, Kind::Apps | Kind::AppGroup) {
                     let ids = &self.app_indices[cell.component];
                     if let Some(i) = ids.iter().position(|&id| id == app) {
-                        return Some(if c.kind == Kind::AppGroup {
+                        let edge = motion_edge(self.config.panels[p.index].edge);
+                        let rect = if c.kind == Kind::AppGroup {
                             cell.rect
                         } else {
                             item_rect(cell.rect, cell.horizontal, i, ids.len(), cell.gap)
-                        });
+                        };
+                        return Some((rect, edge));
                     }
                 }
             }
@@ -755,7 +779,8 @@ impl Shell {
                                     back,
                                     bw,
                                     bh,
-                                    ir,
+                                    self.dock_motion.dock_icon(app, ir,
+                                        motion_edge(self.config.panels[panel.index].edge), now),
                                     app,
                                     font,
                                     icons,
@@ -1058,6 +1083,15 @@ fn paint_image(skin: &dunit_style::shell::Visuals, back: &mut [u32], bw: usize, 
         size,
         size,
     );
+}
+
+fn motion_edge(edge: Edge) -> animation::Edge {
+    match edge {
+        Edge::Top => animation::Edge::Top,
+        Edge::Right => animation::Edge::Right,
+        Edge::Bottom => animation::Edge::Bottom,
+        Edge::Left => animation::Edge::Left,
+    }
 }
 
 fn paint_app(

@@ -155,7 +155,7 @@ fn completed_minimize_retained_only_for_live_minimized_window(){
     let theme=Theme::default();let fx=Effects::default();
     let style=window_effects::PaintStyle{visuals:&skin(),theme:&theme,layout:&Layout,effects:&fx,font:None,apps:&Applications};
     let mut f=window_effects::Effects::new();
-    f.minimize(&w,&[],0,0,(10,10,1,1),0,100,&style);
+    f.minimize(&w,&[],0,0,(10,10,1,1),animation::Edge::Bottom,0,100,&style);
     w.minimized=true;f.prune(&[w.clone()],1000);
     assert!(f.configure(1,animation::Effect::Scale,100,animation::Easing::linear(),1000));
     w.alive=false;f.prune(&[w],2000);
@@ -178,4 +178,126 @@ fn skin() -> dunit_style::shell::Visuals {
     let base=dunit_style::parse(include_str!("../../../../assets/dwm/sdk/dark.dss")).unwrap();
     let sheet=dunit_style::parse_with_tokens(include_str!("../../../../assets/dwm/sdk/shell.dss"),&base.tokens).unwrap();
     dunit_style::shell::Visuals::from_tokens(&sheet.tokens).unwrap()
+}
+
+fn template(slot: u32, property: Option<lua_policy::Property>, from: i64, to: i64) -> lua_policy::Animation {
+    lua_policy::Animation {
+        window_id: 0, target: slot, property, from, to, duration_ms: 200,
+        effect: if slot == lua_policy::motion::MINIMIZE { lua_policy::Effect::Genie }
+                else if slot == lua_policy::motion::MAXIMIZE { lua_policy::Effect::Scale }
+                else { lua_policy::Effect::Fade },
+        curve: core::array::from_fn(|i| (i * 65535 / 32) as i32),
+    }
+}
+
+#[test]
+fn presentation_never_commits_intermediate_sizes_and_zoom_can_reverse() {
+    use lua_policy::{motion::*, Property::*};
+    let mut effects = window_effects::Effects::new();
+    effects.profile = Profile::new(alloc::vec![
+        template(OPEN, Some(Scale), 52428, 65535),
+        template(OPEN, Some(Opacity), 0, 65535),
+        template(MAXIMIZE, None, 0, 0),
+    ]).unwrap();
+    let mut w = window();
+    w.sw = 500;
+    w.sh = 400;
+    effects.transition(&w, None, 100, true);
+    assert_eq!(effects.input_geometry(&w, 100).outer(), (50,40,400,320));
+    assert_eq!(effects.entrance(1,100,255), 0);
+    assert_eq!(effects.entrance(1,300,0), 255);
+    assert_eq!(effects.logical_geometry(&w, 150).outer(), w.outer());
+    assert!(effects.take_geometry_commits(&[w.clone()], 150).is_empty());
+    let original = w.outer();
+    w.sw = 1000;
+    effects.transition(&w, Some(original), 300, true);
+    let middle = effects.input_geometry(&w,400).outer();
+    assert!((749..=750).contains(&middle.2));
+    w.sw = 500;
+    effects.transition(&w,Some(middle),400,true);
+    assert_eq!(effects.input_geometry(&w,400).outer(), middle);
+    assert_eq!(effects.input_geometry(&w,600).outer(), original);
+    effects.transition(&w,None,600,false);
+    assert_eq!(effects.input_geometry(&w,600).outer(), original);
+    assert!(!effects.animating(600));
+}
+
+#[test]
+fn genie_reverses_twice_without_a_pixel_jump() {
+    use lua_policy::motion::*;
+    let mut effects = window_effects::Effects::new();
+    effects.profile = Profile::new(alloc::vec![template(MINIMIZE,None,0,0)]).unwrap();
+    let pixels = [0xff112233u32; 32*32];
+    let mut w = window();
+    w.buf_ptr = pixels.as_ptr().cast();
+    w.buf_size = pixels.len()*4;
+    w.sw = 32; w.sh = 32; w.surface_w = 32; w.surface_h = 32;
+    let style = window_effects::PaintStyle {
+        visuals: &skin(), theme: &Theme::default(), layout: &Layout, effects: &Effects::default(),
+        font: None, apps: &Applications,
+    };
+    let minimize = |e: &mut window_effects::Effects, t| {
+        e.minimize(&w,&[],0,0,(80,80,8,8),animation::Edge::Bottom,t,100,&style)
+    };
+    let frame = |e: &mut window_effects::Effects, t| {
+        let mut pixels = alloc::vec![0; 100*100];
+        e.paint(&mut pixels,100,100,t,0);
+        pixels
+    };
+    minimize(&mut effects,0);
+    let mid = frame(&mut effects,100);
+    assert!(mid.iter().filter(|&&c|c != 0).count() > 64);
+    effects.restore(&w,100,100);
+    assert_eq!(frame(&mut effects,100),mid);
+    let back = frame(&mut effects,150);
+    assert_ne!(back,mid);
+    minimize(&mut effects,150);
+    assert_eq!(frame(&mut effects,150),back);
+    assert!(!effects.animating(360));
+}
+
+#[test]
+fn genie_curves_share_a_clock_and_cannot_cross() {
+    use lua_policy::motion::*;
+    let lead = template(MINIMIZE, None, 0, 0);
+    let mut tail = lead.clone();
+    tail.target = GENIE_TAIL;
+    assert!(Profile::new(alloc::vec![tail.clone()]).is_err());
+    tail.duration_ms += 1;
+    assert!(Profile::new(alloc::vec![lead.clone(), tail.clone()]).is_err());
+    tail.duration_ms = lead.duration_ms;
+    tail.curve[16] += 10;
+    assert!(Profile::new(alloc::vec![lead.clone(), tail.clone()]).is_err());
+    tail.curve[16] -= 20;
+    assert!(Profile::new(alloc::vec![lead, tail]).is_ok());
+}
+
+#[test]
+fn close_scales_and_fades_the_detached_surface_until_retirement() {
+    use lua_policy::{motion::*, Property::*};
+    let mut effects = window_effects::Effects::new();
+    effects.profile = Profile::new(alloc::vec![
+        template(CLOSE,Some(Scale),65535,32768),
+        template(CLOSE,Some(Opacity),65535,0),
+    ]).unwrap();
+    let mut w = window();
+    let pixels = alloc::vec![0xff123456u32;32*32];
+    w.buf_ptr = pixels.as_ptr().cast();
+    w.buf_size = pixels.len()*4;
+    w.sw = 32; w.sh = 32; w.surface_w = 32; w.surface_h = 32;
+    let style = window_effects::PaintStyle {
+        visuals: &skin(), theme: &Theme::default(), layout: &Layout, effects: &Effects::default(),
+        font: None, apps: &Applications,
+    };
+    effects.start(&w,&[],0,0,w.outer(),0,80,animation::Effect::Fade,
+        animation::Easing::linear(),true,&style);
+    drop(pixels);
+    let mut frame = [0;32*32];
+    effects.prune(&[],100);
+    effects.paint(&mut frame,32,32,100,0);
+    assert_eq!(frame[0],0);
+    assert!((127..=128).contains(&(frame[16*32+16] >> 24)));
+    assert_eq!(frame.iter().filter(|&&c|c != 0).count(),24*24);
+    effects.prune(&[],200);
+    assert!(effects.snapshot_geometry(w.id).is_none());
 }

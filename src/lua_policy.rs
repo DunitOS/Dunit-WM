@@ -5,6 +5,8 @@ use alloc::{string::String, vec::Vec};
 
 #[path="lua_windows.rs"]
 pub mod windows;
+#[path="lua_motion.rs"]
+pub mod motion;
 
 const MAX_OUTPUT: usize = 16 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
@@ -298,6 +300,15 @@ struct EventResponse {
 fn parse_event(output: &[u8], event: Event) -> Result<Vec<Animation>, &'static str> {
     parse_event_response(output, event).map(|response| response.animations)
 }
+fn parse_motion(output: &[u8]) -> Result<motion::Profile, &'static str> {
+    let event = Event { name: "reload", window_id: 0, target: 0 };
+    let response = parse_event_response(output, event)?;
+    if !response.commands.is_empty() || !response.widgets.is_empty() {
+        return Err("non-animation response from motion worker");
+    }
+    motion::Profile::new(response.animations)
+}
+
 fn valid_command(action: &str) -> bool {
     if action.is_empty() || action.len() > 128 {
         return false;
@@ -404,7 +415,8 @@ fn parse_event_response(output: &[u8], event: Event) -> Result<EventResponse, &'
         if property.is_some() && effect != Effect::Fade {
             return Err("invalid scalar effect");
         }
-        if window_id == 0 && (property.is_none() || !(1..=2048).contains(&target)) {
+        let template = event.name == "reload" && matches!(target, motion::MINIMIZE | motion::MAXIMIZE | motion::GENIE_TAIL);
+        if window_id == 0 && ((!template && property.is_none()) || !(1..=2048).contains(&target)) {
             return Err("component animation requires scalar property and target");
         }
         let mut curve = [0; 33];
@@ -868,6 +880,35 @@ mod runtime {
         }
     }
 
+    /// One reload event without SNAP/VIEW grants. Reuse the one-shot layout
+    /// worker's deadline, bounded output, exit-status and PTY cleanup path.
+    pub struct MotionLoader {
+        worker: Engine,
+        config: settings::Scripts,
+    }
+    impl MotionLoader {
+        pub fn new(config: &settings::Scripts) -> Option<Self> {
+            if config.motion.as_str().is_empty() { return None; }
+            // This worker runs only the motion file. Layout/events stay opt-in.
+            Some(Self { worker: Engine::new(), config: settings::Scripts { enabled: true, ..*config } })
+        }
+        pub fn poll(&mut self) -> Option<Result<motion::Profile, &'static str>> {
+            if self.worker.child.is_none() {
+                let env = ["DWM_LUA_EVENT=reload", "DWM_LUA_WINDOW=0", "DWM_LUA_TARGET=0"];
+                if let Err(e) = self.worker.start_request(&self.config, self.config.motion.as_str(),
+                    1, 1, 0, &env)
+                {
+                    return Some(Err(e));
+                }
+            }
+            match self.worker.poll_raw() {
+                RawPoll::Pending => None,
+                RawPoll::Failed(reason) => Some(Err(reason)),
+                RawPoll::Ready(bytes, ..) => Some(parse_motion(&bytes)),
+            }
+        }
+    }
+
     pub enum PreflightPoll {
         Pending,
         Ready,
@@ -882,6 +923,8 @@ mod runtime {
         layout_done: bool,
         minima:Vec<(u32,u32)>,
         events_done: bool,
+        motion_loader: Option<MotionLoader>,
+        pub motion: motion::Profile,
     }
     impl Preflight {
         pub fn new(
@@ -895,6 +938,8 @@ mod runtime {
                 events: EventEngine::new(),
                 config: *config,
                 layout_done: !config.enabled,
+                motion_loader: MotionLoader::new(config),
+                motion: motion::Profile::default(),
                 minima:minima.to_vec(),
                 events_done: !config.enabled || config.events.as_str().is_empty(),
             };
@@ -937,6 +982,14 @@ mod runtime {
                     }
                 }
             }
+            if let Some(loader) = &mut self.motion_loader {
+                match loader.poll() {
+                    None => return PreflightPoll::Pending,
+                    Some(Err(reason)) => return PreflightPoll::Failed(reason),
+                    Some(Ok(profile)) => self.motion = profile,
+                }
+                self.motion_loader = None;
+            }
             if self.layout_done && self.events_done {
                 PreflightPoll::Ready
             } else {
@@ -953,11 +1006,28 @@ mod runtime {
 }
 
 #[cfg(not(test))]
-pub use runtime::{Engine, EventEngine, EventPoll, Poll, Preflight, PreflightPoll};
+pub use runtime::{Engine, EventEngine, EventPoll, MotionLoader, Poll, Preflight, PreflightPoll};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_motion_cannot_command_the_desktop_or_bind_a_window() {
+        let mut curve = String::new();
+        for i in 0..=32 { curve.push_str(&alloc::format!(" {}", i * 65535 / 32)); }
+        let good = alloc::format!(
+            "DWM_EVENT 2 reload 0 1\nANIMATE 0 518 genie 450 none 0 0{curve}\nEND\n");
+        assert_eq!(parse_motion(good.as_bytes()).unwrap().duration(motion::MINIMIZE), 450);
+        for bad in [
+            good.replace("ANIMATE 0", "ANIMATE 7"),
+            good.replace("518", "519"),
+            good.replace("END", "COMMAND launcher\nEND"),
+            good.replace("reload", "window_restore"),
+        ] {
+            assert!(parse_motion(bad.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn preflight_must_reject_too_small_cells_before_commit(){

@@ -68,6 +68,9 @@ struct Widget {
 #[derive(Default)]
 pub struct DesktopWidgets {
     widgets: Vec<Widget>,
+    // Complete wallpaper + widgets only. Never store client or panel pixels.
+    backdrop: Vec<u32>,
+    backdrop_key: Option<(usize, usize, u64, bool)>,
     revision: u64,
     area: Option<Rect>,
     hover: Option<Hit>,
@@ -249,7 +252,32 @@ impl DesktopWidgets {
     pub fn refractive(&self,skin:&dunit_style::shell::Visuals)->bool{
         self.widgets.iter().any(|w|{let g=skin.glass(&w.normal); g.refraction>0 || g.physical()})
     }
-    fn changed(&mut self){ self.revision=self.revision.wrapping_add(1); }
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.backdrop_key = None;
+    }
+
+    /// The scene epoch covers theme, wallpaper, font and style reloads.
+    /// Quick settings can also toggle blur without replacing the scene.
+    pub fn restore_base(&self, back: &mut [u32], bw: usize, bh: usize, epoch: u64, blur: bool) -> bool {
+        if self.backdrop_key != Some((bw, bh, epoch, blur)) || self.backdrop.len() != back.len() {
+            return false;
+        }
+        back.copy_from_slice(&self.backdrop);
+        true
+    }
+
+    pub fn remember_base(&mut self, back: &[u32], bw: usize, bh: usize, epoch: u64, blur: bool) {
+        // Limit this optional cache to 16 MiB. A miss is a normal repaint.
+        if back.len() > 4 * 1024 * 1024 || bw.checked_mul(bh) != Some(back.len()) {
+            return;
+        }
+        self.backdrop_key = None;
+        self.backdrop.clear();
+        if self.backdrop.try_reserve_exact(back.len()).is_err() { return; }
+        self.backdrop.extend_from_slice(back);
+        self.backdrop_key = Some((bw, bh, epoch, blur));
+    }
     /// Positions are relative to the available desktop excluding reserved
     /// panels/docks. Clamp rather than generating input outside the viewport.
     pub fn reflow(&mut self,bw:usize,bh:usize,ins:&Insets) {
@@ -604,6 +632,25 @@ kind="button"
 action="launch:gui_settings"
 text="Open Settings"
 "#;
+    #[test]
+    fn retained_base_excludes_later_paint_and_invalidates_on_widget_or_scene_changes() {
+        let mut rt = runtime(CONTROLS);
+        let mut frame = [1,2,3,4];
+        rt.remember_base(&frame,2,2,7,true);
+        frame.fill(99);
+        assert!(!rt.restore_base(&mut frame,2,2,8,true));
+        assert!(!rt.restore_base(&mut frame,2,2,7,false));
+        assert!(!rt.restore_base(&mut frame,4,1,7,true));
+        assert_eq!(frame,[99;4]);
+        assert!(rt.restore_base(&mut frame,2,2,7,true));
+        assert_eq!(frame,[1,2,3,4]);
+        rt.set_hover(Some(Hit {target:TARGET_BASE,slider:false}));
+        assert!(!rt.restore_base(&mut frame,2,2,7,true));
+        rt.remember_base(&frame,2,2,7,true);
+        rt.reflow(640,480,&Insets{left:10,right:0,top:20,bottom:0});
+        assert!(!rt.restore_base(&mut frame,2,2,7,true));
+    }
+
     #[test]fn inherited_glass_tracks_topmost_surface_and_motion_only_once(){
         use dunit_style::shell::GlassPreset;
         let fx=Effects::baseline();

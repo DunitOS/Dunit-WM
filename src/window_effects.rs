@@ -1,6 +1,29 @@
 //! Detached, bounded window snapshots and native property tracks. Client shared
 //! buffers are read only while capturing; animation owns the resulting pixels.
 use super::*;
+use lua_policy::{motion, Property};
+
+/// A visual transition never changes the logical client geometry.
+struct Transition {
+    id: u32,
+    start: u64,
+    duration: u32,
+    from: Option<Geometry>,
+}
+
+fn sample(a: &lua_policy::Animation, elapsed: u64) -> i64 {
+    if elapsed >= a.duration_ms as u64 { return a.to; }
+    let t = (elapsed * animation::UNIT as u64 / a.duration_ms as u64) as u32;
+    let p = Easing::new(a.curve).expect("validated Lua curve").sample(t);
+    a.from + (a.to - a.from) * p as i64 / animation::UNIT as i64
+}
+
+fn centered(r: Rect, scale: i64) -> Rect {
+    let size = |v| (v as i64 * scale / animation::UNIT as i64).clamp(1, 16384) as i32;
+    let width = size(r.width);
+    let height = size(r.height);
+    Rect { x: r.x + (r.width-width)/2, y: r.y + (r.height-height)/2, width, height }
+}
 use animation::{Descriptor, Easing, Edge as MotionEdge, Effect, GenieMap, Rect, Timeline};
 
 const MAX_SNAPSHOT_PIXELS: usize = 16 * 1024 * 1024;
@@ -10,6 +33,8 @@ struct Snapshot {
     report_pid: u32,
     workspace: usize,
     reported: bool,
+    closing: Option<u64>,
+    genie_tail: Option<Easing>,
     source: Rect,
     target: Rect,
     pixels: Vec<u32>,
@@ -95,21 +120,28 @@ pub struct GeometryCommit {
 }
 pub type Geometry = (i32, i32, i32, i32);
 pub struct Effects {
+    pub profile: motion::Profile,
+    transitions: Vec<Transition>,
     snapshots: Vec<Snapshot>,
     alpha: Vec<Scalar>,
 }
 impl Effects {
     pub fn animating(&self, now:u64)->bool {
-        self.snapshots.iter().any(|s|!s.timeline.finished(now))
+        self.transitions.iter().any(|t| now.saturating_sub(t.start) < t.duration as u64)
+            || self.snapshots.iter().any(|s|!s.timeline.finished(now))
             ||self.alpha.iter().any(|s|now.saturating_sub(s.start)<s.duration as u64)
     }
     pub fn new() -> Self {
         Self {
+            profile: motion::Profile::default(),
+            transitions: Vec::new(),
             snapshots: Vec::new(),
             alpha: Vec::new(),
         }
     }
     pub fn prune(&mut self, wins: &[Win], now: u64) {
+        self.transitions.retain(|t| now.saturating_sub(t.start) < t.duration as u64
+            && wins.iter().any(|w| w.alive && !w.minimized && w.shell_id() == t.id));
         self.snapshots.retain(|s| {
             !s.timeline.finished(now)
                 || (s.timeline.minimizing()
@@ -123,13 +155,33 @@ impl Effects {
     /// Unlike a user close animation, an explicitly unmapped protocol
     /// surface has no drawable snapshot or running visual track.
     pub fn surface_lost(&mut self, window_id: u32) {
+        self.transitions.retain(|t| t.id != window_id);
         self.snapshots.retain(|snapshot| snapshot.window_id != window_id);
         self.alpha.retain(|track| track.window_id != window_id);
     }
     pub fn clear(&mut self) {
+        self.transitions.clear();
         self.snapshots.clear();
         self.alpha.clear();
     }
+    pub fn transition(&mut self, w: &Win, from: Option<Geometry>, now: u64, enabled: bool) {
+        let id = w.shell_id();
+        self.transitions.retain(|t| t.id != id);
+        let slot = if from.is_some() { motion::MAXIMIZE } else { motion::OPEN };
+        let duration = self.profile.duration(slot);
+        if enabled && duration > 0 && !w.minimized && !self.covers(id, now) {
+            self.transitions.push(Transition { id, start: now, duration, from });
+        }
+    }
+
+    pub fn entrance(&self, id: u32, now: u64, fallback: u32) -> u32 {
+        let Some(a) = self.profile.tracks(motion::OPEN).find(|a| a.property == Some(Property::Opacity))
+            else { return fallback; };
+        let Some(t) = self.transitions.iter().find(|t| t.id == id && t.from.is_none())
+            else { return 255; };
+        (sample(a, now.saturating_sub(t.start)) * 255 / animation::UNIT as i64).clamp(0,255) as u32
+    }
+
     pub fn alpha(&self, window_id: u32, now: u64) -> u32 {
         self.alpha
             .iter()
@@ -171,7 +223,7 @@ impl Effects {
         });
         true
     }
-    fn geometry(&self, w: &Win, now: u64) -> Win {
+    pub fn logical_geometry(&self, w: &Win, now: u64) -> Win {
         let mut v = w.clone();
         let mut tx = 0;
         let mut ty = 0;
@@ -197,9 +249,31 @@ impl Effects {
         v
     }
     pub fn input_geometry(&self, w: &Win, now: u64) -> Win {
-        self.geometry(w, now)
+        let mut v = self.logical_geometry(w, now);
+        let Some(t) = self.transitions.iter().find(|t| t.id == w.shell_id())
+            else { return v; };
+        let elapsed = now.saturating_sub(t.start);
+        if elapsed >= t.duration as u64 { return v; }
+        let (x,y,width,height) = v.outer();
+        let dest = Rect { x,y,width,height };
+        let r = if let Some((x,y,width,height)) = t.from {
+            let Some(a) = self.profile.tracks(motion::MAXIMIZE).next() else { return v; };
+            let curve = Easing::new(a.curve).expect("validated Lua curve");
+            let p = (elapsed * animation::UNIT as u64 / t.duration as u64) as u32;
+            animation::interpolate_rect(Rect { x,y,width,height }, dest, curve.sample(p) as i64)
+        } else {
+            let Some(a) = self.profile.tracks(motion::OPEN).find(|a| a.property == Some(Property::Scale))
+                else { return v; };
+            centered(dest, sample(a, elapsed))
+        };
+        v.cx = r.x + v.border;
+        v.cy = r.y + v.border + v.title_h;
+        v.sw = (r.width - 2*v.border).max(1);
+        v.sh = (r.height - 2*v.border - v.title_h).max(1);
+        v
     }
     pub fn cancel_geometry(&mut self, window_id: u32) -> bool {
+        self.transitions.retain(|t| t.id != window_id);
         let before=self.alpha.len();
         self.alpha.retain(|s|s.window_id!=window_id||!geometry_property(&s.property));
         self.alpha.len()!=before
@@ -217,7 +291,7 @@ impl Effects {
                     s.finished(now)
                 });
             if found && done {
-                let v = self.geometry(w, now);
+                let v = self.logical_geometry(w, now);
                 commits.push(GeometryCommit {
                     window_id: w.shell_id(),
                     cx: v.cx,
@@ -238,7 +312,7 @@ impl Effects {
         theme: &Theme,
         fx: &super::Effects,
     ) -> (Win, Theme, super::Effects) {
-        let v = self.geometry(w, now);
+        let v = self.input_geometry(w, now);
         let mut t = *theme;
         let mut f = *fx;
         use lua_policy::Property::*;
@@ -278,6 +352,7 @@ impl Effects {
         };
         if let Some(s) = self.snapshots.iter_mut().find(|s| s.window_id == window_id) {
             s.descriptor = descriptor;
+            s.genie_tail = None;
             s.redirect(now, s.timeline.minimizing(), descriptor.duration_ms());
             true
         } else {
@@ -304,6 +379,7 @@ impl Effects {
             return;
         }
         if let Some(s) = self.snapshots.iter_mut().find(|s| s.window_id == w.shell_id()) {
+            let duration = if duration == 0 { 0 } else { s.descriptor.duration_ms() };
             s.redirect(now, false, duration);
         }
     }
@@ -314,10 +390,30 @@ impl Effects {
         bw: usize,
         bh: usize,
         target: (i32, i32, i32, i32),
+        edge: MotionEdge,
         now: u64,
         duration: u32,
         style: &PaintStyle,
     ) {
+        // A second minimize during restore must not replace the live curve.
+        if let Some(s) = self.snapshots.iter_mut().find(|s| s.window_id == w.shell_id()) {
+            s.redirect(now, true, if duration == 0 { 0 } else { s.descriptor.duration_ms() });
+            return;
+        }
+        let mut effect = Effect::Scale;
+        let mut easing = Easing::ease_out();
+        let mut duration = duration;
+        if let Some(a) = self.profile.tracks(motion::MINIMIZE).next() {
+            if duration > 0 { duration = a.duration_ms; }
+            effect = match a.effect {
+                lua_policy::Effect::Genie => Effect::Genie(edge),
+                lua_policy::Effect::Fade => Effect::Fade,
+                lua_policy::Effect::Slide => Effect::Slide,
+                lua_policy::Effect::Scale => Effect::Scale,
+                lua_policy::Effect::Spring => Effect::Spring,
+            };
+            easing = Easing::new(a.curve).expect("validated Lua curve");
+        }
         self.start(
             w,
             back,
@@ -326,8 +422,8 @@ impl Effects {
             target,
             now,
             duration,
-            Effect::Scale,
-            Easing::ease_out(),
+            effect,
+            easing,
             true,
             style,
         );
@@ -346,11 +442,15 @@ impl Effects {
         minimizing: bool,
         style: &PaintStyle,
     ) {
+        let close_ms = self.profile.duration(motion::CLOSE);
+        let closing = minimizing && effect == Effect::Fade && target == w.outer() && close_ms > 0;
+        let duration = if closing && duration != 0 { close_ms } else { duration };
         let Ok(descriptor) = Descriptor::new(effect, duration, easing) else {
             return;
         };
         if let Some(s) = self.snapshots.iter_mut().find(|s| s.window_id == w.shell_id()) {
             s.descriptor = descriptor;
+            s.genie_tail = None;
             s.redirect(now, minimizing, duration);
             return;
         }
@@ -418,6 +518,10 @@ impl Effects {
             window_id: w.shell_id(),
             report_pid: w.pid,
             reported: false,
+            closing: closing.then_some(now),
+            genie_tail: if minimizing && matches!(effect, Effect::Genie(_)) {
+                self.profile.tracks(motion::GENIE_TAIL).next().and_then(|a| Easing::new(a.curve).ok())
+            } else { None },
             workspace: w.ws,
             source,
             target,
@@ -434,48 +538,59 @@ impl Effects {
                 continue;
             }
             let fraction = s.fraction(now);
-            let Ok(frame) = s.descriptor.frame(s.source, s.target, fraction) else {
+            let Ok(mut frame) = s.descriptor.frame(s.source, s.target, fraction) else {
                 continue;
             };
+            if let Some(start) = s.closing {
+                for a in self.profile.tracks(motion::CLOSE) {
+                    let value = sample(a, now.saturating_sub(start));
+                    match a.property {
+                        Some(Property::Scale) => frame.rect = centered(s.source, value),
+                        Some(Property::Opacity) => frame.opacity =
+                            (value * 255 / animation::UNIT as i64).clamp(0,255) as u8,
+                        _ => {}
+                    }
+                }
+            }
             let genie = if let Effect::Genie(edge) = s.descriptor.effect {
-                GenieMap::new(
-                    s.source,
-                    s.target,
-                    edge,
-                    s.descriptor
-                        .easing
-                        .sample(fraction)
-                        .clamp(0, animation::UNIT as i32) as u32,
-                )
-                .ok()
+                let lead = s.descriptor.easing.sample(fraction).clamp(0, animation::UNIT as i32) as u32;
+                if let Some(tail) = &s.genie_tail {
+                    let trail = tail.sample(fraction).clamp(0, lead as i32) as u32;
+                    GenieMap::with_edges(s.source, s.target, edge, lead, trail).ok()
+                } else {
+                    GenieMap::new(s.source, s.target, edge, lead).ok()
+                }
             } else {
                 None
             };
             let mut painted = 0usize;
             let r = genie.as_ref().map(|g| g.bounds()).unwrap_or(frame.rect);
-            for y in r.y.max(0)..(r.y + r.height).min(bh as i32) {
-                for x in r.x.max(0)..(r.x + r.width).min(bw as i32) {
-                    let coord = if let Some(g) = &genie {
-                        g.inverse(x, y)
-                    } else {
-                        Some((
-                            ((x - r.x) as i64 * s.source.width as i64 / r.width as i64) as usize,
-                            ((y - r.y) as i64 * s.source.height as i64 / r.height as i64) as usize,
-                        ))
-                    };
-                    if let Some((sx, sy)) = coord {
-                        if let Some(&pixel) = s.pixels.get(sy * s.source.width as usize + sx) {
-                            painted += 1;
-                            blend_pixel(
-                                back,
-                                bw,
-                                bh,
-                                x,
-                                y,
-                                ((frame.opacity as u32 * (pixel >> 24) / 255) << 24)
-                                    | (pixel & 0x00ff_ffff),
-                            );
-                        }
+            let mut draw = |x: i32, y: i32, sx: usize, sy: usize| {
+                let pixel = s.pixels[sy * s.source.width as usize + sx];
+                painted += 1;
+                blend_pixel(back, bw, bh, x, y,
+                    ((frame.opacity as u32 * (pixel >> 24) / 255) << 24) | (pixel & 0x00ff_ffff));
+            };
+            if let Some(g) = genie {
+                let (origin, extent, limit, cross_limit) = if g.vertical {
+                    (r.y, r.height, bh, bw)
+                } else {
+                    (r.x, r.width, bw, bh)
+                };
+                for axis in origin.max(0)..(origin+extent).min(limit as i32) {
+                    let Some(span) = g.span(axis) else { continue; };
+                    for cross in span.start.max(0)..span.end.min(cross_limit as i32) {
+                        let (sx,sy) = span.sample(cross);
+                        let (x,y) = if g.vertical { (cross,axis) } else { (axis,cross) };
+                        draw(x,y,sx,sy);
+                    }
+                }
+            } else {
+                for y in r.y.max(0)..(r.y + r.height).min(bh as i32) {
+                    let sy = ((y-r.y) as i64 * s.source.height as i64 / r.height as i64) as usize;
+                    for x in r.x.max(0)..(r.x + r.width).min(bw as i32) {
+                        let sx = ((x-r.x) as i64 * s.source.width as i64 / r.width as i64) as usize;
+                        draw(x,y,sx,sy);
                     }
                 }
             }

@@ -206,7 +206,7 @@ impl Cache {
         let mut title_hover = None;
         for w in c.wins {
             let (v, t, fx) = c.window_effects.visual(w, c.now, c.theme, c.effects);
-            let alpha = (animation::progress(c.now, w.born, c.duration, false)
+            let alpha = (c.window_effects.entrance(w.shell_id(), c.now, animation::progress(c.now, w.born, c.duration, false))
                 * c.window_effects.alpha(w.shell_id(), c.now)
                 / 255
                 * w.opacity as u32

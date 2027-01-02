@@ -161,7 +161,7 @@ impl Descriptor {
 fn mix(a: i32, b: i32, p: i64) -> i32 {
     (a as i64 + (b as i64 - a as i64) * p / UNIT as i64) as i32
 }
-fn interpolate_rect(a: Rect, b: Rect, p: i64) -> Rect {
+pub fn interpolate_rect(a: Rect, b: Rect, p: i64) -> Rect {
     Rect {
         x: mix(a.x, b.x, p),
         y: mix(a.y, b.y, p),
@@ -241,103 +241,109 @@ impl Timeline {
     }
 }
 
-/// Inverse scanline warp of a snapshot toward an arbitrary panel icon. The
-/// edge-facing rows narrow before the distant rows, producing the genie neck.
-/// Destinations are sampled backwards to avoid holes in software compositing.
+/// A ruled surface between two moving edges. The edge next to the dock
+/// reaches the icon first, then the far edge follows it down the neck.
 #[derive(Clone, Copy, Debug)]
 pub struct GenieMap {
-    source: Rect,
-    target: Rect,
-    edge: Edge,
-    fraction: u32,
-    bounds: Rect,
+    pub vertical: bool,
+    reverse: bool,
+    axis: i32,
+    extent: i32,
+    source_extent: i32,
+    source_cross: i32,
+    far: (i32, i32),
+    near: (i32, i32),
 }
+
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub start: i32,
+    pub end: i32,
+    source_axis: usize,
+    source_cross: i32,
+    vertical: bool,
+}
+
+impl Span {
+    pub fn sample(self, cross: i32) -> (usize, usize) {
+        let c = ((cross - self.start) as i64 * self.source_cross as i64
+            / (self.end - self.start) as i64) as usize;
+        if self.vertical { (c, self.source_axis) } else { (self.source_axis, c) }
+    }
+}
+
 impl GenieMap {
     pub fn new(source: Rect, target: Rect, edge: Edge, fraction: u32) -> Result<Self, Error> {
-        if !source.valid() || !target.valid() {
-            return Err(Error::Geometry);
-        }
-        let fraction = fraction.min(UNIT);
-        let bounds = interpolate_rect(source, target, fraction as i64);
+        let p = fraction.min(UNIT) as i64;
+        let u = UNIT as i64;
+        let trail = p * p / u;
+        let lead = u - (u-p) * (u-p) * (u-p) / (u*u);
+        Self::with_edges(source, target, edge, lead as u32, trail as u32)
+    }
+
+    pub fn with_edges(source: Rect, target: Rect, edge: Edge, lead: u32, trail: u32)
+        -> Result<Self, Error>
+    {
+        if !source.valid() || !target.valid() { return Err(Error::Geometry); }
+        if trail > lead || lead > UNIT { return Err(Error::Curve); }
+        let vertical = matches!(edge, Edge::Top | Edge::Bottom);
+        let reverse = matches!(edge, Edge::Top | Edge::Left);
+        let axes = |r: Rect| if vertical { (r.y, r.height, r.x, r.width) }
+                             else { (r.x, r.width, r.y, r.height) };
+        let (a, h, x, w) = axes(source);
+        let (b, k, y, v) = axes(target);
+        let (lead, trail) = (lead as i64, trail as i64);
+        // An overlapping panel (or a window dragged beyond its dock)
+        // must never invert the longitudinal interval.
+        let (first, last) = if reverse && b <= a {
+            (lead, trail)
+        } else if !reverse && b+k >= a+h {
+            (trail, lead)
+        } else {
+            let mid = (lead + trail) / 2;
+            (mid, mid)
+        };
+        let axis = mix(a, b, first);
+        let extent = (mix(a+h, b+k, last) - axis).max(1);
+        let section = |t| (mix(x, y, t), mix(x+w, y+v, t));
         Ok(Self {
-            source,
-            target,
-            edge,
-            fraction,
-            bounds,
+            vertical, reverse, axis, extent, source_extent: h, source_cross: w,
+            far: section(trail), near: section(lead),
         })
     }
+
     pub fn bounds(self) -> Rect {
-        self.bounds
-    }
-    /// Returns snapshot-relative integer pixel coordinates, or None outside the
-    /// deformed silhouette. A zero-progress mapping is exactly pixel-identical.
-    pub fn inverse(self, x: i32, y: i32) -> Option<(usize, usize)> {
-        let r = self.bounds;
-        let vertical = matches!(self.edge, Edge::Top | Edge::Bottom);
-        let (axis, origin, extent, source_extent) = if vertical {
-            (
-                y as i64,
-                r.y as i64,
-                r.height as i64,
-                self.source.height as i64,
-            )
+        let start = self.far.0.min(self.near.0);
+        let width = self.far.1.max(self.near.1) - start;
+        if self.vertical {
+            Rect { x: start, y: self.axis, width, height: self.extent }
         } else {
-            (
-                x as i64,
-                r.x as i64,
-                r.width as i64,
-                self.source.width as i64,
-            )
-        };
-        if axis < origin || axis >= origin + extent {
-            return None;
+            Rect { x: self.axis, y: start, width: self.extent, height: width }
         }
-        let along = axis - origin;
-        let mut proximity = along * UNIT as i64 / extent;
-        if matches!(self.edge, Edge::Top | Edge::Left) {
-            proximity = UNIT as i64 - proximity;
-        }
-        let p = self.fraction as i64;
-        // Zero at both temporal endpoints; maximal taper halfway through.
-        let bend = 4 * p * (UNIT as i64 - p) / UNIT as i64;
-        let taper = bend * proximity / UNIT as i64;
-        let (cross_origin, cross_extent, target_origin, target_extent, source_cross, cross) =
-            if vertical {
-                (
-                    r.x,
-                    r.width,
-                    self.target.x,
-                    self.target.width,
-                    self.source.width,
-                    x,
-                )
-            } else {
-                (
-                    r.y,
-                    r.height,
-                    self.target.y,
-                    self.target.height,
-                    self.source.height,
-                    y,
-                )
-            };
-        let width = mix(cross_extent, target_extent.min(cross_extent), taper).max(1) as i64;
-        let center = cross_origin as i64 + cross_extent as i64 / 2;
-        let target_center = target_origin as i64 + target_extent as i64 / 2;
-        let shifted_center = center + (target_center - center) * taper / UNIT as i64;
-        // Clamp to the advertised damage bounds even for remote icon targets.
-        let left = (shifted_center - width / 2).clamp(
-            cross_origin as i64,
-            cross_origin as i64 + cross_extent as i64 - width,
-        );
-        let cross = cross as i64 - left;
-        if cross < 0 || cross >= width {
-            return None;
-        }
-        let a = (along * source_extent / extent) as usize;
-        let b = (cross * source_cross as i64 / width) as usize;
-        Some(if vertical { (b, a) } else { (a, b) })
+    }
+
+    /// Interpolate both sides with horizontal tangents at each endpoint.
+    /// Once per row (column for side docks), never per destination pixel.
+    pub fn span(self, axis: i32) -> Option<Span> {
+        let d = axis as i64 - self.axis as i64;
+        if d < 0 || d >= self.extent as i64 { return None; }
+        let u = UNIT as i64;
+        let mut t = d * u / (self.extent - 1).max(1) as i64;
+        if self.reverse { t = u - t; }
+        let bend = t * t * (3*u - 2*t) / (u*u);
+        let start = mix(self.far.0, self.near.0, bend);
+        let end = mix(self.far.1, self.near.1, bend).max(start+1);
+        Some(Span {
+            start, end, vertical: self.vertical, source_cross: self.source_cross,
+            source_axis: (d * self.source_extent as i64 / self.extent as i64) as usize,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn inverse(self, x: i32, y: i32) -> Option<(usize, usize)> {
+        let (axis, cross) = if self.vertical { (y,x) } else { (x,y) };
+        let span = self.span(axis)?;
+        (span.start..span.end).contains(&cross).then(|| span.sample(cross))
     }
 }
 
@@ -472,6 +478,25 @@ mod tests {
             assert_eq!(end.inverse(ICON.x, ICON.y), Some((0, 0)));
         }
     }
+    #[test]
+    fn genie_leads_with_the_dock_edge_and_bends_outside_linear_bounds() {
+        let map = GenieMap::new(WINDOW, ICON, Edge::Bottom, UNIT / 2).unwrap();
+        let bounds = map.bounds();
+        let linear = interpolate_rect(WINDOW, ICON, (UNIT / 2) as i64);
+        let top = map.span(bounds.y).unwrap();
+        let neck = map.span(bounds.y + bounds.height - 1).unwrap();
+        assert!(bounds.y < linear.y);
+        assert!(bounds.y + bounds.height > linear.y + linear.height);
+        assert!(neck.start > linear.x + linear.width);
+        assert!(neck.end - neck.start < (top.end - top.start) / 2);
+        for y in bounds.y..bounds.y+bounds.height {
+            let span = map.span(y).unwrap();
+            assert!(span.start >= bounds.x && span.end <= bounds.x + bounds.width);
+            assert!(map.inverse(span.start, y).is_some());
+            assert!(map.inverse(span.end, y).is_none());
+        }
+    }
+
     #[test]
     fn dropped_frames_do_not_extend_duration() {
         assert_eq!(progress(1000, 1000, 140, false), 0);

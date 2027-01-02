@@ -197,7 +197,7 @@ impl Scanout {
         };
         let w = &wins[wi];
         let (v, _, shape) = window_effects.visual(w, now, theme, effects);
-        let alpha = (crate::animation::progress(now, w.born, duration, false)
+        let alpha = (window_effects.entrance(w.shell_id(), now, crate::animation::progress(now, w.born, duration, false))
             * window_effects.alpha(w.shell_id(), now)
             / 255
             * w.opacity as u32

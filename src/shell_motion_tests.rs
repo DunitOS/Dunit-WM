@@ -100,3 +100,64 @@ fn invalid_curve_does_not_replace_a_running_track() {
     assert!(tracks.submit(&bad, 100).is_err());
     assert_eq!(tracks.sample(1, (0, 0, 1, 1), 200).opacity, 0);
 }
+
+#[test]
+fn launcher_reverses_without_flashing_and_workspace_mirrors() {
+    use lua_policy::motion::*;
+    let mut enter = action(Property::Opacity, 0, 65535);
+    enter.target = LAUNCHER_OPEN;
+    let mut exit = action(Property::Opacity, 65535, 0);
+    exit.target = LAUNCHER_CLOSE;
+    let mut move_x = action(Property::TranslationX, 50, 0);
+    move_x.target = WORKSPACE;
+    let profile = Profile::new(alloc::vec![enter,exit,move_x]).unwrap();
+    let mut tracks = Tracks::default();
+    let base = (0,0,500,500);
+    tracks.play(&profile, LAUNCHER_OPEN, 513, 10, true, false);
+    let half = tracks.sample(513, base, 110).opacity;
+    assert!((126..=128).contains(&half));
+    tracks.play(&profile, LAUNCHER_CLOSE, 513, 110, true, false);
+    assert_eq!(tracks.sample(513, base, 110).opacity, half);
+    assert_eq!(tracks.sample(513, base, 310).opacity, 0);
+    tracks.play(&profile, WORKSPACE, 514, 310, true, true);
+    assert_eq!(tracks.sample(514, base, 310).rect.0, -50);
+    tracks.play(&profile, WORKSPACE, 514, 320, false, false);
+    assert_eq!(tracks.sample(514, base, 320).rect, base);
+    assert!(!tracks.animating(320));
+}
+
+#[test]
+fn motion_rejects_live_ids_duplicates_and_persistent_displacement() {
+    use lua_policy::motion::*;
+    let mut a = action(Property::TranslationX, 0, 120);
+    a.target = WORKSPACE;
+    assert!(Profile::new(alloc::vec![a.clone()]).is_err());
+    a.to = 0;
+    assert!(Profile::new(alloc::vec![a.clone(),a.clone()]).is_err());
+    a.window_id = 1;
+    assert!(Profile::new(alloc::vec![a]).is_err());
+}
+
+#[test]
+fn dock_growth_lifts_toward_desktop_and_returns_to_the_same_cell() {
+    use animation::Edge;
+    use lua_policy::motion::*;
+    let mut enter = action(Property::Scale,65535,78642);
+    enter.target = DOCK_ENTER;
+    let mut exit = action(Property::Scale,78642,65535);
+    exit.target = DOCK_LEAVE;
+    let mut lift = action(Property::TranslationY,0,-5);
+    lift.target = DOCK_ENTER;
+    let mut lower = action(Property::TranslationY,-5,0);
+    lower.target = DOCK_LEAVE;
+    assert!(Profile::new(alloc::vec![enter.clone()]).is_err());
+    let profile = Profile::new(alloc::vec![enter,exit,lift,lower]).unwrap();
+    let mut tracks = Tracks::default();
+    let base = (100,100,50,50);
+    tracks.play(&profile, DOCK_ENTER, 0, 0, true, false);
+    assert_eq!(tracks.dock_icon(0,base,Edge::Bottom,200), (95,90,60,60));
+    assert_eq!(tracks.dock_icon(0,base,Edge::Right,200), (90,95,60,60));
+    assert_eq!(tracks.dock_icon(1,base,Edge::Bottom,200), base);
+    tracks.play(&profile, DOCK_LEAVE, 0, 200, true, false);
+    assert_eq!(tracks.dock_icon(0,base,Edge::Bottom,400), base);
+}

@@ -14,6 +14,21 @@ use gui_protocol_v1::wire::Request;
 use gui_protocol_v1::wire::{FORMAT_ARGB8888, FORMAT_XRGB8888};
 use gui_protocol_v1::Opcode;
 
+// The session frame, staged Lua reload and SVG rasterizer share one stack.
+// DUNIT_REQUEST_MAIN_STACK_BYTES(128 KiB), per abi/include/dunit/main-stack.h.
+// The kernel retains the lower guard page and non-executable stack.
+#[cfg(all(target_os = "none", target_arch = "x86_64"))]
+core::arch::global_asm!(r#"
+    .pushsection .note.dunit.stack,"a",@note
+    .balign 4
+    .long 6, 16, 0x4453544b
+    .asciz "DUNIT"
+    .balign 4
+    .long 1, 0
+    .quad 131072
+    .popsection
+"#);
+
 mod lua_policy;
 mod animation;
 mod protocol_runtime;
@@ -558,6 +573,9 @@ fn run_desktop_session(
     let mut menu_entries = apps.launcher.clone();
     let mut custom_menu_origin: Option<(i32,i32)> = None;
     let mut effects = window_effects::Effects::new();
+    let mut boot_motion = lua_policy::MotionLoader::new(&cfg.settings.scripts);
+    let mut motion_menu = false;
+    let mut motion_ws = current_ws;
     let mut desktop_tracks=shell_motion::Tracks::default();
     let mut workspace_layer=desktop_motion::Layer::default();
     let mut menu_closed_at=0u64;
@@ -620,6 +638,17 @@ fn run_desktop_session(
             .filter(|&wi| wins[wi].alive && pointer.state.left()).map(|wi| wins[wi].pid));
 
         // Validate the entire reload candidate before replacing live state.
+        if let Some(result) = boot_motion.as_mut().and_then(lua_policy::MotionLoader::poll) {
+            boot_motion = None;
+            match result {
+                Ok(profile) => {
+                    libdunit::println(&alloc::format!("gui_server: Lua motion ready tracks={}", profile.len()));
+                    effects.profile = profile;
+                }
+                Err(reason) => libdunit::println(&alloc::format!(
+                    "gui_server: Lua motion rejected {reason}; native animation retained")),
+            }
+        }
         let mut ready_reload=None;
         if compact {
             // Editable Data profiles and reload requests do not alter this
@@ -629,7 +658,7 @@ fn run_desktop_session(
             reload_requested=false;
             let candidate=settings::load_config();
             reload_candidate=None;
-            if !candidate.valid {ready_reload=Some((candidate,None));}
+            if !candidate.valid {ready_reload=Some((candidate,None,lua_policy::motion::Profile::default()));}
             else if wins.iter().any(|w|w.alive&&w.ws>=candidate.apps.workspaces){
                 libdunit::println("gui_server: settings reload rejected (a removed workspace still contains windows)");
             }else{
@@ -663,13 +692,13 @@ fn run_desktop_session(
                     }else if candidate.settings.scripts.enabled && (active!=*ws||current!=*inputs) {
                         reload_candidate=None;reload_requested=true;
                     }else{
-                        ready_reload=reload_candidate.take().map(|(cfg,_,s,_,_,_,_)|(cfg,Some(s)));
+                        ready_reload=reload_candidate.take().map(|(cfg,probe,s,_,_,_,_)|(cfg,Some(s),probe.motion));
                     }
                 },
                 lua_policy::PreflightPoll::Failed(reason)=>{libdunit::println(&alloc::format!("gui_server: settings reload rejected (Lua preflight {}) — keeping last good",reason));notify_post(&mut notifs,&notifications,animation_now,"Configuration reload rejected: Lua script failed. Previous desktop retained.");reload_candidate=None;}
             }
         }
-        if let Some((ncfg,staged))=ready_reload {
+        if let Some((ncfg,staged,profile))=ready_reload {
             let next_font=load_font_path(ncfg.settings.desktop.font.as_str());
             let next_shell=if let Some(staged)=staged {
                 let mut shell=*staged;let layout=shell.layout;
@@ -762,6 +791,10 @@ fn run_desktop_session(
                 scene_epoch=scene_epoch.wrapping_add(1);
                 shell.describe();
                 effects.clear();
+                boot_motion = None;
+                effects.profile = profile;
+                motion_menu = menu_open;
+                motion_ws = current_ws;
                 desktop_tracks=shell_motion::Tracks::default();
 
                 hovered_component=None;
@@ -964,7 +997,7 @@ fn run_desktop_session(
         pointer_modes.state.bound(pointer_modes.bounds(&wins,(bw,bh)));
         let mut batch=frame_pacing::InputBatch::new();
         let mut pointer_sample=desktop_result!(pointer,batch.next(||libdunit::pointer::read_with_motion(pointer.input)),"pointer queue read");
-        let (mx,my,wx,wy,menu_view,menu_org,menu_ly,qs_applet,qs_edge)=loop {
+        let (mx,my,wx,wy,qs_applet,qs_edge)=loop {
         let mut m = pointer.state;
         m.wheel = 0;
         let sample = pointer_sample.take().expect("input batch always starts with a record or stationary pass");
@@ -1206,7 +1239,8 @@ fn run_desktop_session(
                 }
             }
             if let Some(wi)=hit.filter(|&i|related_surface::modal_blocker(&wins,&z,i).is_none()) {
-                let visual=effects.input_geometry(&wins[wi],animation_now);
+                let visible=effects.input_geometry(&wins[wi],animation_now);
+                let visual=effects.logical_geometry(&wins[wi],animation_now);
                 effects.cancel_geometry(wins[wi].shell_id());
                 if !wins[wi].is_related()&&(visual.sw,visual.sh)!=(wins[wi].sw,wins[wi].sh){wins[wi].desired_size=Some((visual.sw,visual.sh));reconfigure_client(server,clients,&wins[wi],visual.sw as u32,visual.sh as u32,1);}
                 wins[wi].cx=visual.cx;wins[wi].cy=visual.cy;wins[wi].sw=visual.sw;wins[wi].sh=visual.sh;
@@ -1214,7 +1248,7 @@ fn run_desktop_session(
                 z.retain(|&i| i != wi);
                 z.push(wi);
                 related_surface::sync(&mut wins,&mut z,&effects,animation_now,bw,bh,&ins);
-                if wins[wi].in_close(wx, wy, &skin) {
+                if visible.in_close(wx, wy, &skin) {
                     if !window_is_multi(clients,&wins[wi]) {
                         effects.start(&wins[wi],&back,bw,bh,wins[wi].outer(),animation_now,anim_duration_ms,
                             animation::Effect::Fade,animation::Easing::ease_out(),true,
@@ -1228,20 +1262,22 @@ fn run_desktop_session(
                     // app restores its last geometry.
                     session_remember(&mut session, &apps, &wins[wi]);
                     session.persist();
-                } else if wins[wi].in_min(wx, wy, &skin) {
+                } else if visible.in_min(wx, wy, &skin) {
                     // Minimize: drop it from compositing/input; the dock task
                     // switcher restores it on click.
-                    let target=shell.app_target(wins[wi].app as usize,&apps).unwrap_or((bw as i32/2,bh as i32-1,1,1));
-                    effects.minimize(&wins[wi],&back,bw,bh,target,animation_now,anim_duration_ms,
+                    let (target,edge)=shell.dock_target(wins[wi].app as usize).unwrap_or(((bw as i32/2,bh as i32-1,1,1),animation::Edge::Bottom));
+                    effects.minimize(&wins[wi],&back,bw,bh,target,edge,animation_now,anim_duration_ms,
                         &window_effects::PaintStyle{visuals:&skin,theme:&theme,layout:&ly,effects:&fx,font:font.as_ref(),apps:&apps});
                     if let Some(name)=policy.for_app(apps.apps.get(wins[wi].app as usize).map(|a|a.id.as_str()).unwrap_or("")).animation {
                         let (effect,easing)=window_effects::preset(&name,wins[wi].outer(),target);effects.configure(wins[wi].shell_id(),effect,anim_duration_ms,easing,animation_now);
                     }
                     wins[wi].minimized = true;
                     drag = None;
-                } else if wins[wi].in_max(wx, wy, &skin) {
+                } else if visible.in_max(wx, wy, &skin) {
                     // Maximize and restore share the client reconfiguration path.
                     toggle_maximize(server, clients, &mut wins[wi], bw, bh, &ly, &ins);
+                    effects.transition(&wins[wi], Some(visible.outer()), animation_now,
+                        animation_clock.is_some() && anim_duration_ms != 0);
                     drag = None;
                     // Persist the new maximize state (with the preserved floating
                     // rect) so a reopen restores it in the same state.
@@ -1390,7 +1426,7 @@ fn run_desktop_session(
         }
 
         pointer_sample=desktop_result!(pointer,batch.next(||libdunit::pointer::read_with_motion(pointer.input)),"pointer queue read");
-        if pointer_sample.is_none(){break (mx,my,wx,wy,menu_view,menu_org,menu_ly,qs_applet,qs_edge);}
+        if pointer_sample.is_none(){break (mx,my,wx,wy,qs_applet,qs_edge);}
         };
         let focused=keyboard_window(&wins,&z,current_ws);
 
@@ -1554,6 +1590,9 @@ fn run_desktop_session(
                 let (effect,easing)=window_effects::preset(name,win.outer(),target);
                 effects.start(win,&back,bw,bh,target,animation_now,anim_duration_ms,effect,easing,false,
                     &window_effects::PaintStyle{visuals:&skin,theme:&theme,layout:&ly,effects:&fx,font:font.as_ref(),apps:&apps});}
+            if rule.animation.is_none() {
+                effects.transition(win, None, animation_now, animation_clock.is_some() && anim_duration_ms != 0);
+            }
             win.rule_applied=true;
         }
         if scripts.enabled && !scripts.events.as_str().is_empty() {
@@ -1777,6 +1816,34 @@ fn run_desktop_session(
         }
 
         let damage_duration=if animation_clock.is_some(){anim_duration_ms}else{0};
+        let animate = damage_duration != 0;
+        let hover = (!pointer_modes.hidden() && !menu_open && !qs_open && !switcher.active
+            && !shell.commands_open() && drag.is_none()).then_some((mx,my));
+        shell.hover_dock(&effects.profile, hover, animation_now, animate);
+        if menu_open != motion_menu {
+            let slot = if menu_open { lua_policy::motion::LAUNCHER_OPEN }
+                       else { lua_policy::motion::LAUNCHER_CLOSE };
+            desktop_tracks.play(&effects.profile, slot, desktop_motion::LAUNCHER,
+                animation_now, animate, false);
+            motion_menu = menu_open;
+        }
+        if current_ws != motion_ws {
+            desktop_tracks.play(&effects.profile, lua_policy::motion::WORKSPACE,
+                desktop_motion::WORKSPACE, animation_now, animate, current_ws < motion_ws);
+            motion_ws = current_ws;
+        }
+        // Input can change both menu ownership and tracks. Sample again for
+        // this presentation so the first frame never flashes at full opacity.
+        let panel_rect = panel_strip(&ly, &ins, panel_edge, bw, bh);
+        let raw_menu_org = custom_menu_origin.unwrap_or_else(||
+            menu_origin(&ly, panel_edge, panel_rect, menu_entries.len() as i32));
+        let rows = menu_entries.len().max(1) as i32;
+        let menu_view = desktop_tracks.sample(desktop_motion::LAUNCHER,
+            (raw_menu_org.0,raw_menu_org.1,ly.menu_w,rows*ly.menu_item_h),animation_now);
+        let menu_org = (menu_view.rect.0,menu_view.rect.1);
+        let mut menu_ly = ly;
+        menu_ly.menu_w = menu_view.rect.2;
+        menu_ly.menu_item_h = (menu_view.rect.3 / rows).max(1);
         desktop_painter::prune_notifs(
             &mut notifs,
             animation_now,
@@ -1902,7 +1969,7 @@ fn run_desktop_session(
                     workspace_layer: &mut workspace_layer,
                     widgets_enabled: wg.enabled,
                     desk_widgets: &desk_widgets,
-                    desktop_widgets: &desktop_widgets,
+                    desktop_widgets: &mut desktop_widgets,
                     desktop_widget_stats,
                     desktop_widget_stats_valid,
                     mx,

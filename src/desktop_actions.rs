@@ -107,6 +107,7 @@ pub fn run(action: settings::policy::Action, c: &mut Context) {
         }
         Action::Maximize => {
             if let Some(i) = focus {
+                let from = c.effects.input_geometry(&c.wins[i], c.now).outer();
                 toggle_maximize(
                     c.server,
                     c.clients,
@@ -116,18 +117,19 @@ pub fn run(action: settings::policy::Action, c: &mut Context) {
                     c.ly,
                     &c.shell.insets,
                 );
+                c.effects.transition(&c.wins[i], Some(from), c.now, c.duration != 0);
             }
         }
         Action::Close | Action::Minimize => {
             if let Some(mut i) = focus {
                 if action==Action::Close {i=crate::related_surface::close_target(c.wins,c.z,i);}
                 let w = &mut c.wins[i];
-                let target = c.shell.app_target(w.app as usize, c.apps).unwrap_or((
+                let (target, edge) = c.shell.dock_target(w.app as usize).unwrap_or(((
                     c.bw as i32 / 2,
                     c.bh as i32 - 1,
                     1,
                     1,
-                ));
+                ), animation::Edge::Bottom));
                 let style = window_effects::PaintStyle {
                     visuals: &c.shell.visuals,
                     theme: c.theme,
@@ -156,7 +158,7 @@ pub fn run(action: settings::policy::Action, c: &mut Context) {
                     request_window_close(c.server, c.clients, w);
                 } else {
                     c.effects
-                        .minimize(w, c.back, c.bw, c.bh, target, c.now, c.duration, &style);
+                        .minimize(w, c.back, c.bw, c.bh, target, edge, c.now, c.duration, &style);
                     if let Some(name) = c
                         .policy
                         .for_app(
